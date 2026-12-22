@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -18,6 +19,22 @@ import (
 )
 
 var negativeIndexRegexp = regexp.MustCompile(`\.(-\d+)`)
+
+// Param override rules are re-parsed for every request, so compiled patterns are
+// shared by pattern text instead of being stored on the parsed operations.
+var paramOverrideRegexCache sync.Map // map[string]*regexp.Regexp
+
+func getParamOverrideRegex(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := paramOverrideRegexCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	compiled, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	actual, _ := paramOverrideRegexCache.LoadOrStore(pattern, compiled)
+	return actual.(*regexp.Regexp), nil
+}
 
 const (
 	paramOverrideContextRequestHeaders = "request_headers"
@@ -76,6 +93,21 @@ func (e *ParamOverrideReturnError) Error() string {
 	}
 	return e.Message
 }
+
+// ParamOverrideRequestValueError reports a valid condition that could not be
+// evaluated because the request carried a value of another type than the rule
+// compares against, for example a string temperature in a numeric gt rule.
+// The request triggered it, so callers report a 400 instead of a channel error.
+type ParamOverrideRequestValueError struct {
+	Path string
+	Err  error
+}
+
+func (e *ParamOverrideRequestValueError) Error() string {
+	return fmt.Sprintf("comparison failed for path %s: %v", e.Path, e.Err)
+}
+
+func (e *ParamOverrideRequestValueError) Unwrap() error { return e.Err }
 
 func AsParamOverrideReturnError(err error) (*ParamOverrideReturnError, bool) {
 	if err == nil {
@@ -546,6 +578,11 @@ func checkSingleCondition(data []byte, contextJSON string, condition ConditionOp
 
 	result, err := compareGjsonValues(value, targetValue, strings.ToLower(condition.Mode))
 	if err != nil {
+		var valueErr *ParamOverrideRequestValueError
+		if errors.As(err, &valueErr) {
+			valueErr.Path = condition.Path
+			return false, valueErr
+		}
 		return false, fmt.Errorf("comparison failed for path %s: %v", condition.Path, err)
 	}
 
@@ -623,7 +660,7 @@ func compareEqual(jsonValue, targetValue gjson.Result) (bool, error) {
 
 	// 如果类型不同，报错
 	if jsonValue.Type != targetValue.Type {
-		return false, fmt.Errorf("compare for different types, got %v and %v", jsonValue.Type, targetValue.Type)
+		return false, &ParamOverrideRequestValueError{Err: fmt.Errorf("compare for different types, got %v and %v", jsonValue.Type, targetValue.Type)}
 	}
 
 	switch jsonValue.Type {
@@ -639,9 +676,13 @@ func compareEqual(jsonValue, targetValue gjson.Result) (bool, error) {
 }
 
 func compareNumeric(jsonValue, targetValue gjson.Result, operator string) (bool, error) {
-	// 只有数字类型才支持数值比较
-	if jsonValue.Type != gjson.Number || targetValue.Type != gjson.Number {
+	// 只有数字类型才支持数值比较。规则值不是数字是配置错误，
+	// 请求值不是数字是请求错误。
+	if targetValue.Type != gjson.Number {
 		return false, fmt.Errorf("numeric comparison requires both values to be numbers, got %v and %v", jsonValue.Type, targetValue.Type)
+	}
+	if jsonValue.Type != gjson.Number {
+		return false, &ParamOverrideRequestValueError{Err: fmt.Errorf("numeric comparison requires both values to be numbers, got %v and %v", jsonValue.Type, targetValue.Type)}
 	}
 
 	jsonNum := jsonValue.Num
@@ -1731,7 +1772,7 @@ func regexReplaceStringValue(data []byte, path, pattern, replacement string) ([]
 	if pattern == "" {
 		return data, fmt.Errorf("regex pattern is required")
 	}
-	re, err := regexp.Compile(pattern)
+	re, err := getParamOverrideRegex(pattern)
 	if err != nil {
 		return data, err
 	}

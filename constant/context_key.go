@@ -64,6 +64,7 @@ const (
 	ContextKeyAdminRejectReason ContextKey = "admin_reject_reason"
 
 	// ContextKeyLanguage stores the user's language preference for i18n
-	ContextKeyLanguage ContextKey = "language"
-	ContextKeyIsStream ContextKey = "is_stream"
+	ContextKeyLanguage     ContextKey = "language"
+	ContextKeyIsStream     ContextKey = "is_stream"
+	ContextKeyStreamFailed ContextKey = "stream_failed"
 )

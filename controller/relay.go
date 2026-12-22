@@ -89,6 +89,21 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			logger.LogError(c, fmt.Sprintf("relay error: %s", newAPIError.Error()))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			if relayFormat != types.RelayFormatOpenAIRealtime && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+				if c.Writer.Written() {
+					// A heartbeat may already have committed HTTP 200.
+					common.SetContextKey(c, constant.ContextKeyStreamFailed, true)
+					if relayFormat == types.RelayFormatClaude {
+						_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: newAPIError.ToClaudeError()})
+					} else {
+						_ = helper.ObjectData(c, gin.H{"error": newAPIError.ToOpenAIError()})
+						helper.Done(c)
+					}
+					return
+				}
+				c.Header("Content-Type", "application/json; charset=utf-8")
+				c.Writer.Header().Del("Transfer-Encoding")
+			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
 				helper.WssError(c, ws, newAPIError.ToOpenAIError())
@@ -111,7 +126,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if common.IsRequestBodyTooLargeError(err) || errors.Is(err, common.ErrRequestBodyTooLarge) {
 			newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
 		} else {
-			newAPIError = types.NewError(err, types.ErrorCodeInvalidRequest)
+			newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
 		return
 	}
@@ -122,6 +137,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
+	if settings := operation_setting.GetGeneralSetting(); relayFormat == types.RelayFormatClaude && relayInfo.IsStream && settings.PingIntervalEnabled && !relayInfo.DisablePing {
+		stop := helper.StartStreamKeepAlive(c, time.Duration(settings.PingIntervalSeconds)*time.Second)
+		defer stop()
+	}
 	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
 	needCountToken := constant.CountToken
 	// Avoid building huge CombineText (strings.Join) when token counting and sensitive check are both disabled.
@@ -316,7 +335,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 }
 
 func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
-	if openaiErr == nil {
+	if openaiErr == nil || (c.Request != nil && c.Request.Context().Err() != nil) {
 		return false
 	}
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {

@@ -100,9 +100,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Error(err)
 			return
 		}
-		sendResponsesStreamData(c, streamResponse, data)
+		writeErr := helper.ResponseChunkData(c, streamResponse, data)
 		switch streamResponse.Type {
-		case "response.completed":
+		case "response.completed", "response.done":
 			if streamResponse.Response != nil {
 				if streamResponse.Response.Usage != nil {
 					if streamResponse.Response.Usage.InputTokens != 0 {
@@ -138,7 +138,14 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				}
 			}
 		}
-	})
+		if writeErr != nil {
+			sr.Stop(writeErr)
+			return
+		}
+		if responsesCompleted(streamResponse) {
+			sr.Delivered()
+		}
+	}, helper.WithFirstResponsePredicate(hasResponsesStreamOutput))
 
 	if usage.CompletionTokens == 0 {
 		// 计算输出文本的 token 数量
@@ -157,4 +164,33 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 
 	return usage, nil
+}
+
+// Responses starts with lifecycle events that carry no generated output.
+func hasResponsesStreamOutput(data string) bool {
+	var chunk struct {
+		Type  string `json:"type"`
+		Delta string `json:"delta"`
+		Item  *struct {
+			Type string `json:"type"`
+		} `json:"item"`
+	}
+	if common.UnmarshalJsonStr(data, &chunk) != nil {
+		return false
+	}
+	return chunk.Delta != "" || (chunk.Type == "response.output_item.added" && chunk.Item != nil && chunk.Item.Type == "function_call") || chunk.Type == "response.image_generation_call.partial_image"
+}
+
+func responsesCompleted(event dto.ResponsesStreamResponse) bool {
+	r := event.Response
+	if r == nil || r.Error != nil || r.IncompleteDetails != nil {
+		return false
+	}
+	switch event.Type {
+	case "response.completed":
+		return len(r.Status) == 0 || string(r.Status) == `"completed"`
+	case "response.done":
+		return string(r.Status) == `"completed"`
+	}
+	return false
 }

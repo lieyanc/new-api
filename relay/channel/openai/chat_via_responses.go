@@ -309,6 +309,13 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
+		if streamResp.Type == "response.done" && !responsesCompleted(streamResp) {
+			if streamResp.Response == nil || streamResp.Response.Error != nil || string(streamResp.Response.Status) == `"failed"` {
+				streamResp.Type = "response.failed"
+			} else {
+				return
+			}
+		}
 		switch streamResp.Type {
 		case "response.created":
 			if streamResp.Response != nil {
@@ -442,7 +449,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 		case "response.function_call_arguments.done":
 
-		case "response.completed":
+		case "response.completed", "response.done":
 			if streamResp.Response != nil {
 				if streamResp.Response.Model != "" {
 					model = streamResp.Response.Model
@@ -493,6 +500,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				sentStop = true
 			}
 
+			if responsesCompleted(streamResp) {
+				sr.Done()
+			}
 		case "response.error", "response.failed":
 			if streamResp.Response != nil {
 				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
@@ -507,7 +517,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 		default:
 		}
-	})
+	}, helper.WithFirstResponsePredicate(hasResponsesStreamOutput))
 
 	if streamErr != nil {
 		return nil, streamErr

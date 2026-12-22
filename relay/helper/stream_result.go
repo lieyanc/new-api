@@ -8,8 +8,9 @@ import (
 // to record soft errors, signal fatal stops, or mark normal completion.
 // StreamScannerHandler checks IsStopped() after each callback invocation.
 type StreamResult struct {
-	status  *relaycommon.StreamStatus
-	stopped bool
+	status    *relaycommon.StreamStatus
+	stopped   bool
+	delivered bool
 }
 
 func newStreamResult(status *relaycommon.StreamStatus) *StreamResult {
@@ -39,6 +40,12 @@ func (r *StreamResult) Stop(err error) {
 func (r *StreamResult) Done() {
 	r.status.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 	r.stopped = true
+}
+
+// Delivered is only called after a terminal success event has been flushed.
+func (r *StreamResult) Delivered() {
+	r.delivered = true
+	r.Done()
 }
 
 // IsStopped returns whether Stop() or Done() was called during this chunk.
