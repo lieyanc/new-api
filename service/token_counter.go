@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -222,7 +223,11 @@ func EstimateRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *rela
 	if meta.TokenType == types.TokenTypeTextNumber {
 		tkm += utf8.RuneCountInString(meta.CombineText)
 	} else {
-		tkm += CountTextToken(meta.CombineText, model)
+		tokens, err := countTextToken(c.Request.Context(), meta.CombineText, model)
+		if err != nil {
+			return 0, err
+		}
+		tkm += tokens
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
@@ -395,14 +400,16 @@ func CountAudioTokenOutput(audioBase64 string, audioFormat string) (int, error) 
 
 // CountTextToken 统计文本的token数量，仅OpenAI模型使用tokenizer，其余模型使用估算
 func CountTextToken(text string, model string) int {
+	n, _ := countTextToken(context.Background(), text, model)
+	return n
+}
+
+func countTextToken(ctx context.Context, text, model string) (int, error) {
 	if text == "" {
-		return 0
+		return 0, nil
 	}
-	if common.IsOpenAITextModel(model) {
-		tokenEncoder := getTokenEncoder(model)
-		return getTokenNum(tokenEncoder, text)
-	} else {
-		// 非openai模型，使用tiktoken-go计算没有意义，使用估算节省资源
-		return EstimateTokenByModel(model, text)
+	if !common.IsOpenAITextModel(model) {
+		return EstimateTokenByModel(model, text), nil
 	}
+	return countTokenRuns(ctx, text, getTokenEncoder(model).Count)
 }
