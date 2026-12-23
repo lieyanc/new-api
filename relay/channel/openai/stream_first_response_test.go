@@ -233,5 +233,40 @@ func TestResponsesCompletedReleasesReader(t *testing.T) {
 func TestResponsesOutputAndTerminalState(t *testing.T) {
 	assert.False(t, hasResponsesStreamOutput(`{"type":"response.created"}`))
 	assert.True(t, hasResponsesStreamOutput(`{"type":"response.output_text.delta","delta":"Hi"}`))
+	assert.True(t, hasResponsesStreamOutput(`{"type":"response.custom.delta","delta":{"text":"Hi"}}`))
+	assert.False(t, hasResponsesStreamOutput(`{"type":"response.custom.delta","delta":{}}`))
 	assert.False(t, responsesCompleted(dto.ResponsesStreamResponse{Type: "response.done", Response: &dto.OpenAIResponsesResponse{Status: []byte(`"failed"`)}}))
+}
+
+func TestResponsesToChatStream_ResponseDoneIncompletePreservesUsage(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+
+	body := strings.Join([]string{
+		`data: {"type":"response.created","response":{"model":"gpt-5","created_at":1700000000}}`,
+		`data: {"type":"response.output_text.delta","delta":"Hello"}`,
+		`data: {"type":"response.done","response":{"status":"incomplete","incomplete_details":{"reasoning":"max_output_tokens"},"model":"gpt-5","usage":{"input_tokens":100,"output_tokens":50,"total_tokens":150,"input_tokens_details":{"cached_tokens":40}}}}`,
+		`data: [DONE]`,
+		``,
+	}, "\n\n")
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	stream := true
+	info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "gpt-5", Stream: &stream}, nil)
+	require.NoError(t, err)
+	info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "gpt-5"}
+	info.DisablePing = true
+
+	usage, apiErr := OaiResponsesToChatStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body))})
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 100, usage.PromptTokens)
+	assert.Equal(t, 50, usage.CompletionTokens)
+	assert.Equal(t, 150, usage.TotalTokens)
+	assert.Equal(t, 40, usage.PromptTokensDetails.CachedTokens)
+	assert.Contains(t, recorder.Body.String(), `"finish_reason":"length"`)
 }

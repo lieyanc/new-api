@@ -410,6 +410,15 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil && errors.Is(err, c.Request.Context().Err()) {
+			logger.LogInfo(c, "do request canceled by client: "+err.Error())
+			return nil, types.NewError(
+				c.Request.Context().Err(),
+				types.ErrorCodeDoRequestFailed,
+				types.ErrOptionWithSkipRetry(),
+				types.ErrOptionWithNoRecordErrorLog(),
+			)
+		}
 		logger.LogError(c, "do request failed: "+err.Error())
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}

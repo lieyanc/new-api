@@ -36,6 +36,11 @@ func newContainerUsage() *containerUsage {
 	return &containerUsage{cgroupRoot: defaultCgroupRoot, schedulableCPUs: float64(runtime.NumCPU())}
 }
 
+func (u *containerUsage) resetCPUBaseline() {
+	u.cpuLastUsec = 0
+	u.cpuLastSampled = time.Time{}
+}
+
 // cpuSaturation 返回相对容器可用 CPU 的使用率（百分比）。
 // 可用 CPU 取 cgroup 配额与可调度 CPU 的较小者：配额大于 cpuset 或节点核数时，
 // 按配额计算会让容器打满也无法触发保护。

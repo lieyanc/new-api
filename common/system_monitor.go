@@ -68,6 +68,7 @@ func StartSystemMonitor() {
 		for {
 			config := GetPerformanceMonitorConfig()
 			if !config.Enabled {
+				usage.resetCPUBaseline()
 				detector = overloadDetector{}
 				latestSystemStatus.Store(SystemStatus{SampledAt: time.Now()})
 				time.Sleep(systemMonitorInterval)

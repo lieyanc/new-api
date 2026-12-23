@@ -312,7 +312,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if streamResp.Type == "response.done" && !responsesCompleted(streamResp) {
 			if streamResp.Response == nil || streamResp.Response.Error != nil || string(streamResp.Response.Status) == `"failed"` {
 				streamResp.Type = "response.failed"
-			} else {
+			} else if string(streamResp.Response.Status) != `"incomplete"` && streamResp.Response.IncompleteDetails == nil {
 				return
 			}
 		}
@@ -491,6 +491,8 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				finishReason := "stop"
 				if sawToolCall && outputText.Len() == 0 {
 					finishReason = "tool_calls"
+				} else if streamResp.Response != nil && (string(streamResp.Response.Status) == `"incomplete"` || streamResp.Response.IncompleteDetails != nil) {
+					finishReason = "length"
 				}
 				stop := helper.GenerateStopResponse(responseId, createAt, model, finishReason)
 				if !sendChatChunk(stop) {

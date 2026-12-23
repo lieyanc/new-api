@@ -87,6 +87,31 @@ func TestContainerCPUSaturation(t *testing.T) {
 	}
 }
 
+func TestContainerCPUSaturationResetBaseline(t *testing.T) {
+	usage := newTestContainerUsage(t, 4, map[string]string{
+		"cpu.max":  "200000 100000\n",
+		"cpu.stat": "usage_usec 1000000\n",
+	})
+	base := time.Date(2026, 9, 11, 3, 0, 0, 0, time.UTC)
+	_, ok := usage.cpuSaturation(base)
+	assert.False(t, ok)
+
+	writeTestCgroupFile(t, filepath.Join(usage.cgroupRoot, "cpu.stat"), "usage_usec 6000000\n")
+	got, ok := usage.cpuSaturation(base.Add(5 * time.Second))
+	require.True(t, ok)
+	assert.InDelta(t, 50, got, 0.01)
+
+	usage.resetCPUBaseline()
+	writeTestCgroupFile(t, filepath.Join(usage.cgroupRoot, "cpu.stat"), "usage_usec 26000000\n")
+	_, ok = usage.cpuSaturation(base.Add(1 * time.Hour))
+	assert.False(t, ok, "重置基线后的首次采样应重新建立基线")
+
+	writeTestCgroupFile(t, filepath.Join(usage.cgroupRoot, "cpu.stat"), "usage_usec 36000000\n")
+	got, ok = usage.cpuSaturation(base.Add(1*time.Hour + 5*time.Second))
+	require.True(t, ok)
+	assert.InDelta(t, 100, got, 0.01)
+}
+
 func TestContainerCPUSaturationFallsBackWithoutQuota(t *testing.T) {
 	tests := []struct {
 		name  string

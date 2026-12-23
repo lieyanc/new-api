@@ -264,6 +264,8 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 	stream := awsResp.GetStream()
 	defer stream.Close()
 
+	helper.SetEventStreamHeaders(c)
+
 	claudeInfo := &claude.ClaudeResponseInfo{
 		ResponseId:   helper.GetResponseID(c),
 		Created:      common.GetTimestamp(),

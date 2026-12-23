@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -169,8 +170,8 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 // Responses starts with lifecycle events that carry no generated output.
 func hasResponsesStreamOutput(data string) bool {
 	var chunk struct {
-		Type  string `json:"type"`
-		Delta string `json:"delta"`
+		Type  string          `json:"type"`
+		Delta json.RawMessage `json:"delta"`
 		Item  *struct {
 			Type string `json:"type"`
 		} `json:"item"`
@@ -178,7 +179,7 @@ func hasResponsesStreamOutput(data string) bool {
 	if common.UnmarshalJsonStr(data, &chunk) != nil {
 		return false
 	}
-	return chunk.Delta != "" || (chunk.Type == "response.output_item.added" && chunk.Item != nil && chunk.Item.Type == "function_call") || chunk.Type == "response.image_generation_call.partial_image"
+	return hasNonEmptyJSONValue(chunk.Delta) || (chunk.Type == "response.output_item.added" && chunk.Item != nil && chunk.Item.Type == "function_call") || chunk.Type == "response.image_generation_call.partial_image"
 }
 
 func responsesCompleted(event dto.ResponsesStreamResponse) bool {

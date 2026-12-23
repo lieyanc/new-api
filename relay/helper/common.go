@@ -232,11 +232,17 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
 }
 
 func writeStreamEvent(c *gin.Context, eventType, data string) error {
+	if c == nil || c.Writer == nil {
+		return errors.New("context or writer is nil")
+	}
 	if requestContextDone(c) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
 	event := common.CustomEvent{Data: fmt.Sprintf("event: %s\n", eventType)}
+	if !c.Writer.Written() && c.Writer.Header().Get("Content-Type") == "" {
+		event.WriteContentType(c.Writer)
+	}
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}
@@ -257,6 +263,9 @@ func StringData(c *gin.Context, str string) error {
 	}
 
 	event := common.CustomEvent{Data: "data: " + str}
+	if !c.Writer.Written() && c.Writer.Header().Get("Content-Type") == "" {
+		event.WriteContentType(c.Writer)
+	}
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}

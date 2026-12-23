@@ -2,6 +2,8 @@ package channel
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,8 @@ import (
 	appcommon "github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -86,4 +90,90 @@ func TestReplayableRequestNotClosedOnEarlyHeaders(t *testing.T) {
 	if body.closed {
 		t.Fatal("request body closed while transport may still be uploading")
 	}
+}
+
+func TestDoRequestClientCancelDoesNotDisableChannel(t *testing.T) {
+	service.InitHttpClient()
+	client := service.GetHttpClient()
+	prevTransport := client.Transport
+	prevAutoDisable := appcommon.AutomaticDisableChannelEnabled
+	prevRanges := append([]operation_setting.StatusCodeRange(nil), operation_setting.AutomaticDisableStatusCodeRanges...)
+	t.Cleanup(func() {
+		client.Transport = prevTransport
+		appcommon.AutomaticDisableChannelEnabled = prevAutoDisable
+		operation_setting.AutomaticDisableStatusCodeRanges = prevRanges
+	})
+
+	appcommon.AutomaticDisableChannelEnabled = true
+	operation_setting.AutomaticDisableStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 500, End: 500}}
+
+	t.Run("client cancel skips retry, error log and channel disable", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client.Transport = replayRoundTripper(func(r *http.Request) (*http.Response, error) {
+			cancel()
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+		req, err := http.NewRequest(http.MethodPost, "http://upstream.invalid/v1/chat/completions", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = doRequest(c, req, &relaycommon.RelayInfo{
+			IsStream:    true,
+			DisablePing: true,
+			ChannelMeta: &relaycommon.ChannelMeta{},
+		})
+		if err == nil {
+			t.Fatal("expected error when client cancels")
+		}
+		apiErr := types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+		if !errors.Is(apiErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", apiErr)
+		}
+		if !types.IsSkipRetryError(apiErr) {
+			t.Fatal("expected skipRetry on client cancel")
+		}
+		if types.IsRecordErrorLog(apiErr) {
+			t.Fatal("expected client cancel not to record channel error log")
+		}
+		if service.ShouldDisableChannel(apiErr) {
+			t.Fatal("client cancel must not disable a healthy channel")
+		}
+	})
+
+	t.Run("upstream transport failure still allows channel disable", func(t *testing.T) {
+		client.Transport = replayRoundTripper(func(r *http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req, err := http.NewRequest(http.MethodPost, "http://upstream.invalid/v1/chat/completions", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = doRequest(c, req, &relaycommon.RelayInfo{
+			IsStream:    true,
+			DisablePing: true,
+			ChannelMeta: &relaycommon.ChannelMeta{},
+		})
+		if err == nil {
+			t.Fatal("expected transport error")
+		}
+		apiErr := types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+		if types.IsSkipRetryError(apiErr) {
+			t.Fatal("unexpected skipRetry on upstream transport failure")
+		}
+		if !types.IsRecordErrorLog(apiErr) {
+			t.Fatal("expected upstream transport failure to record channel error log")
+		}
+		if !service.ShouldDisableChannel(apiErr) {
+			t.Fatal("expected upstream transport failure with status 500 to match disable range")
+		}
+	})
 }
