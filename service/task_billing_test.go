@@ -434,55 +434,6 @@ func TestRecalculate_Subscription_NegativeDelta(t *testing.T) {
 // Simulates the flow in updateVideoSingleTask (service/task_polling.go)
 // ===========================================================================
 
-// simulatePollBilling reproduces the CAS + billing logic from updateVideoSingleTask.
-// It takes a persisted task (already in DB), applies the new status, and performs
-// the conditional update + billing exactly as the polling loop does.
-func simulatePollBilling(ctx context.Context, task *model.Task, newStatus model.TaskStatus, actualQuota int) {
-	snap := task.Snapshot()
-
-	shouldRefund := false
-	shouldSettle := false
-	quota := task.Quota
-
-	task.Status = newStatus
-	switch string(newStatus) {
-	case model.TaskStatusSuccess:
-		task.Progress = "100%"
-		task.FinishTime = 9999
-		shouldSettle = true
-	case model.TaskStatusFailure:
-		task.Progress = "100%"
-		task.FinishTime = 9999
-		task.FailReason = "upstream error"
-		if quota != 0 {
-			shouldRefund = true
-		}
-	default:
-		task.Progress = "50%"
-	}
-
-	isDone := task.Status == model.TaskStatus(model.TaskStatusSuccess) || task.Status == model.TaskStatus(model.TaskStatusFailure)
-	if isDone && snap.Status != task.Status {
-		won, err := task.UpdateWithStatus(snap.Status)
-		if err != nil {
-			shouldRefund = false
-			shouldSettle = false
-		} else if !won {
-			shouldRefund = false
-			shouldSettle = false
-		}
-	} else if !snap.Equal(task.Snapshot()) {
-		_, _ = task.UpdateWithStatus(snap.Status)
-	}
-
-	if shouldSettle && actualQuota > 0 {
-		RecalculateTaskQuota(ctx, task, actualQuota, "test settle")
-	}
-	if shouldRefund {
-		RefundTaskQuota(ctx, task, task.FailReason)
-	}
-}
-
 func TestCASGuardedRefund_Win(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()
@@ -499,7 +450,7 @@ func TestCASGuardedRefund_Win(t *testing.T) {
 	task.Status = model.TaskStatus(model.TaskStatusInProgress)
 	require.NoError(t, model.DB.Create(task).Error)
 
-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusFailure), 0)
+	require.NoError(t, ApplyVideoTaskResult(ctx, &mockAdaptor{}, task, relaycommon.FailTaskInfo("upstream error"), task.Data))
 
 	// CAS wins: task in DB should now be FAILURE
 	var reloaded model.Task
@@ -537,7 +488,7 @@ func TestCASGuardedRefund_Lose(t *testing.T) {
 
 	// Our process still has the old in-memory state (IN_PROGRESS) and tries to transition
 	// task.Status is still IN_PROGRESS in the snapshot
-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusFailure), 0)
+	require.NoError(t, ApplyVideoTaskResult(ctx, &mockAdaptor{}, task, relaycommon.FailTaskInfo("upstream error"), task.Data))
 
 	// CAS lost: user quota should NOT change (no double refund)
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
@@ -564,7 +515,7 @@ func TestCASGuardedSettle_Win(t *testing.T) {
 	task.Status = model.TaskStatus(model.TaskStatusInProgress)
 	require.NoError(t, model.DB.Create(task).Error)
 
-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusSuccess), actualQuota)
+	require.NoError(t, ApplyVideoTaskResult(ctx, &mockAdaptor{adjustReturn: actualQuota}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}, task.Data))
 
 	// CAS wins: task should be SUCCESS
 	var reloaded model.Task
@@ -595,7 +546,7 @@ func TestNonTerminalUpdate_NoBilling(t *testing.T) {
 	require.NoError(t, model.DB.Create(task).Error)
 
 	// Simulate a non-terminal poll update (still IN_PROGRESS, progress changed)
-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusInProgress), 0)
+	require.NoError(t, ApplyVideoTaskResult(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusInProgress, Progress: "50%"}, task.Data))
 
 	// User quota should NOT change
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
@@ -648,7 +599,8 @@ func TestSettle_PerCallBilling_SkipsAdaptorAdjust(t *testing.T) {
 	adaptor := &mockAdaptor{adjustReturn: 2000}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
 
-	settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	require.NoError(t, task.Insert())
+	require.NoError(t, settleTaskBillingOnComplete(ctx, adaptor, task, taskResult))
 
 	// Per-call: no adjustment despite adaptor returning 2000
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
@@ -675,7 +627,8 @@ func TestSettle_PerCallBilling_SkipsTotalTokens(t *testing.T) {
 	adaptor := &mockAdaptor{adjustReturn: 0}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, TotalTokens: 9999}
 
-	settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	require.NoError(t, task.Insert())
+	require.NoError(t, settleTaskBillingOnComplete(ctx, adaptor, task, taskResult))
 
 	// Per-call: no recalculation by tokens
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
@@ -703,7 +656,8 @@ func TestSettle_NonPerCall_AdaptorAdjustWorks(t *testing.T) {
 	adaptor := &mockAdaptor{adjustReturn: adaptorQuota}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
 
-	settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	require.NoError(t, task.Insert())
+	require.NoError(t, settleTaskBillingOnComplete(ctx, adaptor, task, taskResult))
 
 	// Non-per-call: adaptor adjustment applies (refund 2000)
 	assert.Equal(t, initQuota+(preConsumed-adaptorQuota), getUserQuota(t, userID))
