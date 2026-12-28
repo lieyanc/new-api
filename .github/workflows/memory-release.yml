@@ -43,9 +43,14 @@ jobs:
           go-version: '1.26.1'
           cache: true
       - name: Test affected paths with the image Go version
+        shell: bash
         run: |
-          go test -p 2 ./common ./relay/common ./relay/channel ./service ./relay -run 'Test(DeepCopy|BodyReplay|DiskBody|ApplyParamOverride|RemoveDisabledFields|MarshalResponsesRequest|OutboundBody|DisabledField|BatchedParam|ReplayableRequest|ResponseHeaderTimeout)' -count=1
-          go test -race -p 2 ./common -run 'Test(BodyReplay|DiskBody)' -count=1
+          set -euo pipefail
+          # Test complete packages so new regressions automatically run. The
+          # main package embeds web/dist, which is built in the Docker step.
+          packages=(./common/... ./controller/... ./dto/... ./middleware/... ./model/... ./pkg/... ./relay/... ./service/... ./setting/... ./types/...)
+          go test -p 2 -count=1 "${packages[@]}"
+          go test -race -p 2 -count=1 "${packages[@]}"
       - name: Build linux/amd64 image
         run: |
           printf '%s\n' "$RELEASE_VERSION" > VERSION
