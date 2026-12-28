@@ -55,11 +55,13 @@ func usesRequestProbe(node ast.Node) bool {
 }
 
 type cachedEntry struct {
-	prog          *vm.Program
-	usedVars      map[string]bool
-	usedUsageKeys map[string]bool
-	version       int
-	fixedPricing  bool
+	prog           *vm.Program
+	usedVars       map[string]bool
+	usedUsageKeys  map[string]bool
+	version        int
+	fixedPricing   bool
+	taskProgram    *vm.Program
+	taskConditions []*vm.Program
 }
 
 var (
@@ -193,6 +195,11 @@ func compileEntryFromCacheByHash(exprStr, hash string) (*cachedEntry, error) {
 		version:       version,
 		fixedPricing:  fixedPricing,
 	}
+	if vars["u"] && usesRequestProbe(prog.Node()) {
+		if err := entry.compileTaskConditions(body, version); err != nil {
+			return nil, err
+		}
+	}
 	cacheMu.Lock()
 	if len(cache) >= maxCacheSize {
 		cache = make(map[string]*cachedEntry, 64)
@@ -264,24 +271,11 @@ func UsedVarsByHash(exprStr, hash string) map[string]bool {
 	if exprStr == "" {
 		return nil
 	}
-	cacheMu.RLock()
-	if entry, ok := cache[hash]; ok {
-		cacheMu.RUnlock()
-		return entry.usedVars
-	}
-	cacheMu.RUnlock()
-
-	// Compile (and cache) to populate usedVars
-	if _, err := compileFromCacheByHash(exprStr, hash); err != nil {
+	entry, err := compileEntryFromCacheByHash(exprStr, hash)
+	if err != nil {
 		return nil
 	}
-	cacheMu.RLock()
-	entry, ok := cache[hash]
-	cacheMu.RUnlock()
-	if ok {
-		return entry.usedVars
-	}
-	return nil
+	return entry.usedVars
 }
 
 // chatQuantityVars are the quantities a chat request fills: the token counts of
@@ -303,24 +297,11 @@ func UsedUsageKeys(exprStr string) map[string]bool {
 	if exprStr == "" {
 		return nil
 	}
-	hash := ExprHashString(exprStr)
-	cacheMu.RLock()
-	if entry, ok := cache[hash]; ok {
-		cacheMu.RUnlock()
-		return entry.usedUsageKeys
-	}
-	cacheMu.RUnlock()
-
-	if _, err := compileFromCacheByHash(exprStr, hash); err != nil {
+	entry, err := compileEntryFromCacheByHash(exprStr, ExprHashString(exprStr))
+	if err != nil {
 		return nil
 	}
-	cacheMu.RLock()
-	entry, ok := cache[hash]
-	cacheMu.RUnlock()
-	if ok {
-		return entry.usedUsageKeys
-	}
-	return nil
+	return entry.usedUsageKeys
 }
 
 // InvalidateCache clears the compiled-expression cache.

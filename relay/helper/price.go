@@ -251,15 +251,15 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 		estimatedCompletionTokens = meta.MaxTokens
 	}
 
-	requestInput, err := ResolveIncomingBillingExprRequestInput(c, info)
+	vars := billingexpr.UsedVars(exprStr)
+	if vars["u"] {
+		return types.PriceData{}, fmt.Errorf("u() requires task usage")
+	}
+	requestInput, err := BillingRequestInputForExpr(c, info, vars)
 	if err != nil {
 		return types.PriceData{}, err
 	}
-
-	if billingexpr.UsedVars(exprStr)["u"] {
-		return types.PriceData{}, fmt.Errorf("u() requires task usage")
-	}
-	if req, ok := info.Request.(*dto.ImageRequest); ok && req.N != nil && billingexpr.UsedVars(exprStr)["image_count"] {
+	if req, ok := info.Request.(*dto.ImageRequest); ok && req.N != nil && vars["image_count"] {
 		n := int(*req.N)
 		requestInput.ImageCount = &n
 	}

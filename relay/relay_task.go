@@ -183,7 +183,13 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	info.OriginModelName = modelName
 	expr, _ := billing_setting.GetBillingExpr(modelName)
 	info.TieredBillingSnapshot = nil
-	expressionBilling := billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr && (billingexpr.UsedVars(expr)["u"] || billingexpr.UsesFixedPricing(expr))
+	tiered := billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr
+	if tiered {
+		if _, err := billingexpr.CompileFromCache(expr); err != nil {
+			return nil, service.TaskErrorWrapperLocal(err, "model_price_error", http.StatusBadRequest)
+		}
+	}
+	expressionBilling := tiered && (billingexpr.UsedVars(expr)["u"] || billingexpr.UsesFixedPricing(expr))
 	var priceData types.PriceData
 	var err error
 	if expressionBilling {
@@ -204,7 +210,22 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		if req.Mode != "" {
 			facts["mode"] = req.Mode
 		}
+		vars := billingexpr.UsedVars(expr)
+		input, inputErr := helper.BillingRequestInputForExpr(c, info, vars)
+		if inputErr == nil && vars["param"] && len(input.Body) == 0 && c.Request.PostForm != nil {
+			// Multipart fields are strings. Never include uploaded file contents.
+			fields := make(map[string]string, len(c.Request.PostForm))
+			for key := range c.Request.PostForm {
+				fields[key] = c.Request.PostForm.Get(key)
+			}
+			input.Body, inputErr = common.Marshal(fields)
+		}
+		if inputErr != nil {
+			return nil, service.TaskErrorWrapperLocal(inputErr, "read_request_body_failed", http.StatusBadRequest)
+		}
+		info.BillingRequestInput = &input
 		priceData, err = service.TaskExpressionPrice(info, expr, group, facts)
+		info.BillingRequestInput = nil
 	} else {
 		priceData, err = helper.ModelPriceHelperPerCall(c, info)
 	}

@@ -101,6 +101,8 @@ Powered by [expr-lang/expr](https://github.com/expr-lang/expr). Expressions are 
 
 Asynchronous task expressions such as `tier("base", u("seconds") * 0.4)` return USD directly. Submission freezes the expression, group ratio and estimated quantities. Polling overlays the upstream usage fields and settles the difference. If a quantity is available only on completion, submission reserves the configured pre-consume quota scaled by group ratio. If the final expression cannot be evaluated, the reservation stands and the error is logged.
 
+For usage-priced tasks, request and time conditions are evaluated on submission. Only the Boolean results are stored with the pricing snapshot. A condition such as `header("X-Plan") == "fast" && u("seconds") > 5` keeps the original plan check and evaluates the duration threshold again with the measured seconds. Conditions that directly compare a raw request value with a measured quantity are rejected at compile time. For older tasks missing required condition results, settlement retains the reservation and logs the missing snapshot data.
+
 ### Expression Examples
 
 ```

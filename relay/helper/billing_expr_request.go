@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"bytes"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -11,19 +12,35 @@ import (
 )
 
 func ResolveIncomingBillingExprRequestInput(c *gin.Context, info *relaycommon.RelayInfo) (billingexpr.RequestInput, error) {
+	return resolveBillingRequestInput(c, info, true, true)
+}
+
+// BillingRequestInputForExpr avoids loading disk-backed JSON or copying
+// headers when the compiled pricing rule cannot read them.
+func BillingRequestInputForExpr(c *gin.Context, info *relaycommon.RelayInfo, vars map[string]bool) (billingexpr.RequestInput, error) {
+	return resolveBillingRequestInput(c, info, vars["param"], vars["header"])
+}
+
+func resolveBillingRequestInput(c *gin.Context, info *relaycommon.RelayInfo, body, headers bool) (billingexpr.RequestInput, error) {
+	var input billingexpr.RequestInput
+	if headers && info != nil {
+		input.Headers = cloneStringMap(info.RequestHeaders)
+	}
 	if info != nil && info.BillingRequestInput != nil {
-		input := cloneRequestInput(*info.BillingRequestInput)
-		merged := cloneStringMap(info.RequestHeaders)
-		for k, v := range input.Headers {
-			merged[k] = v
+		src := info.BillingRequestInput
+		if headers {
+			for k, v := range src.Headers {
+				input.Headers[k] = v
+			}
 		}
-		input.Headers = merged
-		return input, nil
+		if body && src.Body != nil {
+			input.Body = bytes.Clone(src.Body)
+		}
+		input.ImageCount, input.Usage = src.ImageCount, src.Usage
 	}
 
-	input := billingexpr.RequestInput{}
-	if info != nil {
-		input.Headers = cloneStringMap(info.RequestHeaders)
+	if !body || input.Body != nil {
+		return input, nil
 	}
 
 	bodyBytes, err := readIncomingBillingExprBody(c)
@@ -59,18 +76,6 @@ func readIncomingBillingExprBody(c *gin.Context) ([]byte, error) {
 		return nil, err
 	}
 	return storage.Bytes()
-}
-
-func cloneRequestInput(src billingexpr.RequestInput) billingexpr.RequestInput {
-	input := billingexpr.RequestInput{
-		Headers:    cloneStringMap(src.Headers),
-		ImageCount: src.ImageCount,
-		Usage:      src.Usage,
-	}
-	if len(src.Body) > 0 {
-		input.Body = append([]byte(nil), src.Body...)
-	}
-	return input
 }
 
 func isJSONContentType(contentType string) bool {

@@ -21,8 +21,21 @@ func TaskExpressionPrice(info *relaycommon.RelayInfo, expr string, group types.G
 	if billingexpr.UsesChatQuantities(expr) || vars["u"] && billingexpr.UsesFixedPricing(expr) {
 		return types.PriceData{}, fmt.Errorf("task pricing cannot mix token, fixed and usage units")
 	}
-	snap := &billingexpr.BillingSnapshot{ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), ModelName: info.OriginModelName, BillingMode: "tiered_expr", GroupRatio: group.GroupRatio, QuotaPerUnit: common.QuotaPerUnit, TaskUsageBilling: vars["u"], UsageFacts: facts}
+	snap := &billingexpr.BillingSnapshot{
+		ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), ExprVersion: billingexpr.ExprVersion(expr),
+		ModelName: info.OriginModelName, BillingMode: "tiered_expr", GroupRatio: group.GroupRatio,
+		QuotaPerUnit: common.QuotaPerUnit, TaskUsageBilling: vars["u"], UsageFacts: facts,
+	}
 	input := billingexpr.RequestInput{Usage: facts, Headers: info.RequestHeaders}
+	if req := info.BillingRequestInput; req != nil {
+		input.Body = req.Body
+		if req.Headers != nil {
+			input.Headers = req.Headers
+		}
+	}
+	if err := snap.FreezeTaskConditions(input); err != nil {
+		return types.PriceData{}, err
+	}
 	quota := 0
 	missing := false
 	for key := range billingexpr.UsedUsageKeys(expr) {
@@ -38,6 +51,8 @@ func TaskExpressionPrice(info *relaycommon.RelayInfo, expr string, group types.G
 			return types.PriceData{}, err
 		}
 		quota = result.ActualQuotaAfterGroup
+		snap.EstimatedTier = result.MatchedTier
+		snap.EstimatedQuotaBeforeGroup = result.ActualQuotaBeforeGroup
 	}
 	snap.EstimatedQuotaAfterGroup = quota
 	info.TieredBillingSnapshot = snap
@@ -45,6 +60,11 @@ func TaskExpressionPrice(info *relaycommon.RelayInfo, expr string, group types.G
 }
 
 func completedTaskExpressionQuota(task *model.Task, result *relaycommon.TaskInfo, snap *billingexpr.BillingSnapshot) (int, error) {
+	// Old snapshots lack the original predicate results. Preserve their
+	// reservation instead of silently repricing with empty headers or body.
+	if err := snap.ValidateTaskConditions(); err != nil {
+		return 0, err
+	}
 	facts := map[string]any{}
 	for key, v := range snap.UsageFacts {
 		facts[key] = v
@@ -70,7 +90,7 @@ func completedTaskExpressionQuota(task *model.Task, result *relaycommon.TaskInfo
 				value = raw["video_count"]
 			case "tokens":
 				value = raw["completion_tokens"]
-				if !value.Exists() && result.TotalTokens > 0 {
+				if !value.Exists() && result != nil && result.TotalTokens > 0 {
 					facts[key] = float64(result.TotalTokens)
 				}
 			case "image_count":

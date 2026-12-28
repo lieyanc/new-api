@@ -51,17 +51,44 @@ func RunExprByHashWithRequest(exprStr, hash string, params TokenParams, request 
 }
 
 func runProgram(prog *vm.Program, params TokenParams, request RequestInput) (float64, TraceResult, error) {
+	return runWithConditions(prog, params, request, nil)
+}
+
+func runWithConditions(prog *vm.Program, params TokenParams, request RequestInput, conditions []bool) (float64, TraceResult, error) {
 	trace := TraceResult{}
+	env, err := programEnv(params, request, &trace)
+	if err != nil {
+		return 0, trace, err
+	}
+	if conditions != nil {
+		env[taskConditionsKey] = conditions
+	}
+
+	out, err := expr.Run(prog, env)
+	if err != nil {
+		return 0, trace, fmt.Errorf("expr run error: %w", err)
+	}
+	f, ok := out.(float64)
+	if !ok {
+		return 0, trace, fmt.Errorf("expr result is %T, want float64", out)
+	}
+	if math.IsInf(f, 0) || math.IsNaN(f) || f < 0 {
+		return 0, trace, fmt.Errorf("invalid billing amount %v", f)
+	}
+	return f, trace, nil
+}
+
+func programEnv(params TokenParams, request RequestInput, trace *TraceResult) (map[string]any, error) {
 	headers := normalizeHeaders(request.Headers)
 
 	imageCount := 1
 	if request.ImageCount != nil {
 		imageCount = *request.ImageCount
 		if imageCount < 1 || imageCount > MaxImageCount {
-			return 0, trace, fmt.Errorf("image_count must be between 1 and %d", MaxImageCount)
+			return nil, fmt.Errorf("image_count must be between 1 and %d", MaxImageCount)
 		}
 	}
-	env := map[string]interface{}{
+	return map[string]any{
 		"image_count": float64(imageCount),
 		"img_cr":      params.ImgCR,
 		"fixed": func(amount float64) float64 {
@@ -115,20 +142,7 @@ func runProgram(prog *vm.Program, params TokenParams, request RequestInput) (flo
 		"abs":     math.Abs,
 		"ceil":    math.Ceil,
 		"floor":   math.Floor,
-	}
-
-	out, err := expr.Run(prog, env)
-	if err != nil {
-		return 0, trace, fmt.Errorf("expr run error: %w", err)
-	}
-	f, ok := out.(float64)
-	if !ok {
-		return 0, trace, fmt.Errorf("expr result is %T, want float64", out)
-	}
-	if math.IsInf(f, 0) || math.IsNaN(f) || f < 0 {
-		return 0, trace, fmt.Errorf("invalid billing amount %v", f)
-	}
-	return f, trace, nil
+	}, nil
 }
 
 func timeInZone(tz string) time.Time {

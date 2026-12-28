@@ -42,7 +42,9 @@ type TraceResult struct {
 // BillingSnapshot captures the billing rule state frozen at pre-consume time.
 // It is fully serializable and contains no compiled program pointers.
 type BillingSnapshot struct {
-	TaskUsageBilling          bool           `json:"task_usage_billing,omitempty"`
+	TaskUsageBilling bool `json:"task_usage_billing,omitempty"`
+	// Only the truth values of request predicates survive asynchronous settlement.
+	TaskConditions            []bool         `json:"task_conditions,omitempty"`
 	UsageFacts                map[string]any `json:"usage_facts,omitempty"`
 	BillingMode               string         `json:"billing_mode"`
 	ModelName                 string         `json:"model_name"`
