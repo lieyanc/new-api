@@ -1,6 +1,8 @@
 package model
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -21,84 +23,79 @@ type QuotaData struct {
 	Quota     int    `json:"quota" gorm:"default:0"`
 }
 
-func UpdateQuotaData() {
+func UpdateQuotaData(ctx context.Context) {
 	for {
 		if common.DataExportEnabled {
-			common.SysLog("正在更新数据看板数据...")
-			SaveQuotaDataCache()
+			if err := saveDashboardData(); err != nil {
+				common.SysError(err.Error())
+			}
 		}
-		time.Sleep(time.Duration(common.DataExportInterval) * time.Minute)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(max(1, common.DataExportInterval)) * time.Minute):
+		}
 	}
 }
 
 var CacheQuotaData = make(map[string]*QuotaData)
-var CacheQuotaDataLock = sync.Mutex{}
+var CacheQuotaDataLock sync.Mutex
+var dashboardFlushMu sync.Mutex
 
-func logQuotaDataCache(userId int, username string, modelName string, quota int, createdAt int64, tokenUsed int) {
-	key := fmt.Sprintf("%d-%s-%s-%d", userId, username, modelName, createdAt)
-	quotaData, ok := CacheQuotaData[key]
-	if ok {
-		quotaData.Count += 1
-		quotaData.Quota += quota
-		quotaData.TokenUsed += tokenUsed
-	} else {
-		quotaData = &QuotaData{
-			UserID:    userId,
-			Username:  username,
-			ModelName: modelName,
-			CreatedAt: createdAt,
-			Count:     1,
-			Quota:     quota,
-			TokenUsed: tokenUsed,
-		}
+func mergeQuotaData(key string, data *QuotaData) {
+	CacheQuotaDataLock.Lock()
+	defer CacheQuotaDataLock.Unlock()
+	if current := CacheQuotaData[key]; current != nil {
+		current.Count += data.Count
+		current.Quota += data.Quota
+		current.TokenUsed += data.TokenUsed
+		return
 	}
-	CacheQuotaData[key] = quotaData
+	CacheQuotaData[key] = data
 }
 
 func LogQuotaData(userId int, username string, modelName string, quota int, createdAt int64, tokenUsed int) {
-	// 只精确到小时
-	createdAt = createdAt - (createdAt % 3600)
-
-	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	logQuotaDataCache(userId, username, modelName, quota, createdAt, tokenUsed)
+	createdAt -= createdAt % 3600
+	key := fmt.Sprintf("%d-%s-%s-%d", userId, username, modelName, createdAt)
+	mergeQuotaData(key, &QuotaData{
+		UserID: userId, Username: username, ModelName: modelName, CreatedAt: createdAt,
+		Count: 1, Quota: quota, TokenUsed: tokenUsed,
+	})
 }
 
-func SaveQuotaDataCache() {
+// SaveQuotaDataCache is the shutdown barrier. Wallet and token updates are
+// independent of dashboard export. A retry only processes outstanding records.
+func SaveQuotaDataCache() error {
+	return errors.Join(batchUpdate(), saveDashboardData())
+}
+
+func saveDashboardData() error {
+	dashboardFlushMu.Lock()
+	defer dashboardFlushMu.Unlock()
 	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	size := len(CacheQuotaData)
-	// 如果缓存中有数据，就保存到数据库中
-	// 1. 先查询数据库中是否有数据
-	// 2. 如果有数据，就更新数据
-	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range CacheQuotaData {
-		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").Where("user_id = ? and username = ? and model_name = ? and created_at = ?",
-			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt).First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			//quotaDataDB.Count += quotaData.Count
-			//quotaDataDB.Quota += quotaData.Quota
-			//DB.Table("quota_data").Save(quotaDataDB)
-			increaseQuotaData(quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.Count, quotaData.Quota, quotaData.CreatedAt, quotaData.TokenUsed)
-		} else {
-			DB.Table("quota_data").Create(quotaData)
+	pending := CacheQuotaData
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+
+	var firstErr error
+	for key, data := range pending {
+		result := DB.Table("quota_data").Where("user_id = ? and username = ? and model_name = ? and created_at = ?",
+			data.UserID, data.Username, data.ModelName, data.CreatedAt).Updates(map[string]any{
+			"count":      gorm.Expr("count + ?", data.Count),
+			"quota":      gorm.Expr("quota + ?", data.Quota),
+			"token_used": gorm.Expr("token_used + ?", data.TokenUsed),
+		})
+		if result.Error == nil && result.RowsAffected == 0 {
+			result = DB.Table("quota_data").Create(data)
+		}
+		if result.Error != nil {
+			mergeQuotaData(key, data)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("saving dashboard quota data: %w", result.Error)
+			}
 		}
 	}
-	CacheQuotaData = make(map[string]*QuotaData)
-	common.SysLog(fmt.Sprintf("保存数据看板数据成功，共保存%d条数据", size))
-}
-
-func increaseQuotaData(userId int, username string, modelName string, count int, quota int, createdAt int64, tokenUsed int) {
-	err := DB.Table("quota_data").Where("user_id = ? and username = ? and model_name = ? and created_at = ?",
-		userId, username, modelName, createdAt).Updates(map[string]interface{}{
-		"count":      gorm.Expr("count + ?", count),
-		"quota":      gorm.Expr("quota + ?", quota),
-		"token_used": gorm.Expr("token_used + ?", tokenUsed),
-	}).Error
-	if err != nil {
-		common.SysLog(fmt.Sprintf("increaseQuotaData error: %s", err))
-	}
+	return firstErr
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {

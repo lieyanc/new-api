@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -97,8 +98,16 @@ func main() {
 	// 热更新配置
 	go model.SyncOptions(common.SyncFrequency)
 
-	// 数据看板
-	go model.UpdateQuotaData()
+	// Stop producers and periodic writers before the final quota flush.
+	workerCtx, stopWorkers := context.WithCancel(context.Background())
+	defer stopWorkers()
+	var quotaWorkers sync.WaitGroup
+	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
+		common.BatchUpdateEnabled = true
+		common.SysLog("batch update enabled with interval " + strconv.Itoa(common.BatchUpdateInterval) + "s")
+		quotaWorkers.Go(func() { model.RunBatchUpdater(workerCtx) })
+	}
+	quotaWorkers.Go(func() { model.UpdateQuotaData(workerCtx) })
 
 	if os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {
 		frequency, err := strconv.Atoi(os.Getenv("CHANNEL_UPDATE_FREQUENCY"))
@@ -129,17 +138,8 @@ func main() {
 	controller.StartChannelUpstreamModelUpdateTask()
 
 	if common.IsMasterNode && constant.UpdateTask {
-		gopool.Go(func() {
-			controller.UpdateMidjourneyTaskBulk()
-		})
-		gopool.Go(func() {
-			controller.UpdateTaskBulk()
-		})
-	}
-	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
-		common.BatchUpdateEnabled = true
-		common.SysLog("batch update enabled with interval " + strconv.Itoa(common.BatchUpdateInterval) + "s")
-		model.InitBatchUpdater()
+		quotaWorkers.Go(func() { controller.UpdateMidjourneyTaskBulk(workerCtx) })
+		quotaWorkers.Go(func() { controller.UpdateTaskBulk(workerCtx) })
 	}
 
 	if os.Getenv("ENABLE_PPROF") == "true" {
@@ -216,12 +216,30 @@ func main() {
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	stopWorkers()
+	workersDone := make(chan struct{})
+	go func() { quotaWorkers.Wait(); close(workersDone) }()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(fmt.Sprintf("server forced to shutdown: %v", err))
 	}
-	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
-	if common.DataExportEnabled {
-		model.SaveQuotaDataCache()
+	select {
+	case <-workersDone:
+	case <-ctx.Done():
+		common.SysError("task workers did not finish before the shutdown deadline")
+	}
+
+	// Always drain billing, even when dashboard export is disabled.
+	for attempt := 1; ; attempt++ {
+		err := model.SaveQuotaDataCache()
+		if err == nil {
+			break
+		}
+		common.SysError(fmt.Sprintf("quota flush attempt %d: %v", attempt, err))
+		if attempt >= 3 || ctx.Err() != nil {
+			common.SysError("server exiting with unsaved quota data")
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
 	common.SysLog("server exited")
 }
