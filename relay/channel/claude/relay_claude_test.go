@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/stretchr/testify/require"
 )
@@ -379,4 +380,23 @@ func TestRequestOpenAI2ClaudeMessage_ConvertsTextFileContentToText(t *testing.T)
 	require.Equal(t, "text", content[0].Type)
 	require.NotNil(t, content[0].Text)
 	require.Equal(t, "alpha\nbeta", *content[0].Text)
+}
+
+func TestRequestOpenAI2ClaudeMessage_FileJSONAndDataURI(t *testing.T) {
+	var request dto.GeneralOpenAIRequest
+	require.NoError(t, common.UnmarshalJsonStr(`{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":[
+        {"type":"file","file":{"filename":"notes.TXT","file_data":"aGk="}},
+        {"type":"file","file":{"filename":"report.PDF","file_data":"data:application/pdf;base64,JVBERi0xLjQK"}},
+        {"type":"file","file":{"filename":"unknown.bin","file_data":"YQ=="}},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}
+    ]}]}`, &request))
+	out, err := RequestOpenAI2ClaudeMessage(nil, request)
+	require.NoError(t, err)
+	content := out.Messages[0].Content.([]dto.ClaudeMediaMessage)
+	require.Len(t, content, 3)
+	require.Equal(t, "hi", *content[0].Text)
+	require.Equal(t, "document", content[1].Type)
+	require.Equal(t, "JVBERi0xLjQK", content[1].Source.Data)
+	require.Equal(t, "image", content[2].Type)
+	require.Equal(t, "image/png", content[2].Source.MediaType)
 }
