@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/types"
@@ -246,6 +247,8 @@ func writeStreamEvent(c *gin.Context, eventType, data string) error {
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}
+	// The event header has already been committed, even if the data write fails.
+	common.SetContextKey(c, constant.ContextKeyStreamOutput, true)
 	event.Data = fmt.Sprintf("data: %s", data)
 	if err := event.Render(c.Writer); err != nil {
 		return err
@@ -269,6 +272,7 @@ func StringData(c *gin.Context, str string) error {
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}
+	common.SetContextKey(c, constant.ContextKeyStreamOutput, true)
 	return FlushWriter(c)
 }
 

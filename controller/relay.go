@@ -88,6 +88,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	defer func() {
 		if newAPIError != nil {
 			logger.LogError(c, fmt.Sprintf("relay error: %s", newAPIError.Error()))
+			if common.GetContextKeyBool(c, constant.ContextKeyStreamErrorSent) {
+				return
+			}
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			if relayFormat != types.RelayFormatOpenAIRealtime && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
 				if c.Writer.Written() {
@@ -207,6 +210,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
+		if relayInfo.RetryIndex > 0 {
+			// A pre-output failure belongs to the previous attempt. Only the
+			// final result should affect success accounting in middleware.
+			common.SetContextKey(c, constant.ContextKeyStreamFailed, false)
+			relayInfo.StreamStatus = nil
+			relayInfo.ReceivedResponseCount = 0
+		}
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
@@ -337,7 +347,8 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 }
 
 func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
-	if openaiErr == nil || (c.Request != nil && c.Request.Context().Err() != nil) {
+	if openaiErr == nil || common.GetContextKeyBool(c, constant.ContextKeyStreamOutput) ||
+		(c.Request != nil && c.Request.Context().Err() != nil) {
 		return false
 	}
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {

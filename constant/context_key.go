@@ -67,4 +67,7 @@ const (
 	ContextKeyLanguage     ContextKey = "language"
 	ContextKeyIsStream     ContextKey = "is_stream"
 	ContextKeyStreamFailed ContextKey = "stream_failed"
+	// Protocol data commits the request to one upstream. Heartbeats do not.
+	ContextKeyStreamOutput    ContextKey = "stream_output"
+	ContextKeyStreamErrorSent ContextKey = "stream_error_sent"
 )

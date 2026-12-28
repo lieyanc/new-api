@@ -206,6 +206,16 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 		summary.PromptTokens -= summary.CacheCreationTokens
 	}
 
+	if !summary.IsClaudeUsageSemantic && !legacyClaudeDerived && summary.CacheTokens > 0 {
+		// Match expression pricing: a cached image or audio token takes
+		// the cache rate once. Keep the original provider usage intact.
+		cachedImage, cachedAudio := cachedMediaOverlap(usage)
+		summary.CacheTokens = min(summary.CacheTokens, max(0, summary.PromptTokens))
+		remaining := max(0, summary.PromptTokens-summary.CacheTokens-summary.CacheCreationTokens)
+		summary.ImageTokens = min(remaining, max(0, summary.ImageTokens-cachedImage))
+		summary.AudioTokens = min(remaining-summary.ImageTokens, max(0, summary.AudioTokens-cachedAudio))
+	}
+
 	dPromptTokens := decimal.NewFromInt(int64(summary.PromptTokens))
 	dCacheTokens := decimal.NewFromInt(int64(summary.CacheTokens))
 	dImageTokens := decimal.NewFromInt(int64(summary.ImageTokens))

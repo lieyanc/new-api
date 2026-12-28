@@ -122,6 +122,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var usage = &dto.Usage{}
 	var streamItems []string // store stream items
 	var lastStreamData string
+	var streamErr *types.NewAPIError
+	var finished bool
 	var secondLastStreamData string // 存储倒数第二个stream data，用于音频模型
 
 	// 检查是否为音频模型
@@ -134,6 +136,19 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				sr.Error(err)
 			}
 		}
+		// A Chat Completions upstream may return HTTP 200 and an error
+		// frame instead of a final choice. Never synthesize a success for it.
+		if strings.Contains(data, "\"error\"") {
+			var event dto.ResponsesStreamResponse
+			if common.UnmarshalJsonStr(data, &event) == nil && (event.Error != nil || event.Type == "error") {
+				_, streamErr = responsesTerminal(event)
+				sr.Stop(streamErr)
+				return
+			}
+		}
+		if strings.Contains(data, "\"finish_reason\"") && gjson.Get(data, "choices.0.finish_reason").String() != "" {
+			finished = true
+		}
 		if len(data) > 0 {
 			// 对音频模型，保存倒数第二个stream data
 			if isAudioModel && lastStreamData != "" {
@@ -145,6 +160,12 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
 
+	if streamErr != nil {
+		return nil, streamErr
+	}
+	if err := unfinishedStreamError(c, info, finished); err != nil {
+		return nil, err
+	}
 	// 对音频模型，从倒数第二个stream data中提取usage信息
 	if isAudioModel && secondLastStreamData != "" {
 		var streamResp struct {

@@ -1,15 +1,16 @@
 package openai
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
@@ -17,20 +18,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
-
-func copyResponsesCacheDetails(dst, src *dto.InputTokenDetails) {
-	if src == nil {
-		return
-	}
-	dst.CachedTokens = src.CachedTokens
-	dst.CachedTokensDetails = src.CachedTokensDetails
-	if src.CachedTokensDetails != nil {
-		dst.ImageTokens = src.ImageTokens
-	}
-	dst.CachedCreationTokens = src.CachedCreationTokens
-	dst.CacheWriteTokens = src.CacheWriteTokens
-	dst.CacheWriteTokensDetails = src.CacheWriteTokensDetails
-}
 
 func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
@@ -45,8 +32,8 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if apiErr := responseFailure(&responsesResponse); apiErr != nil {
+		return nil, apiErr
 	}
 
 	if responsesResponse.HasImageGenerationCall() {
@@ -59,13 +46,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	// compute usage
-	usage := dto.Usage{}
-	if responsesResponse.Usage != nil {
-		usage.PromptTokens = responsesResponse.Usage.InputTokens
-		usage.CompletionTokens = responsesResponse.Usage.OutputTokens
-		usage.TotalTokens = responsesResponse.Usage.TotalTokens
-		copyResponsesCacheDetails(&usage.PromptTokensDetails, responsesResponse.Usage.InputTokensDetails)
-	}
+	usage := responsesResponse.Usage.ResponsesUsage()
 	if info == nil || info.ResponsesUsageInfo == nil || info.ResponsesUsageInfo.BuiltInTools == nil {
 		return &usage, nil
 	}
@@ -89,33 +70,40 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	defer service.CloseResponseBodyGracefully(resp)
 
-	var usage = &dto.Usage{}
+	var usage dto.Usage
+	var streamErr *types.NewAPIError
 	var responseTextBuilder strings.Builder
+	var hasUsage, finished bool
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
-		// 检查当前数据是否包含 completed 状态和 usage 信息
 		var streamResponse dto.ResponsesStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
 			logger.LogError(c, "failed to unmarshal stream response: "+err.Error())
 			sr.Error(err)
 			return
 		}
+		finish, failure := responsesTerminal(streamResponse)
 		writeErr := helper.ResponseChunkData(c, streamResponse, data)
+		if failure != nil {
+			streamErr = failure
+			if writeErr == nil {
+				// The native error event is already on the wire. The controller
+				// still needs the error to refund the reservation.
+				common.SetContextKey(c, constant.ContextKeyStreamErrorSent, true)
+			}
+			sr.Stop(failure)
+			return
+		}
+		if writeErr == nil && info.IsFirstResponsePending() && responsesEventHasOutput(streamResponse) {
+			info.SetFirstResponseTime()
+		}
 		switch streamResponse.Type {
-		case "response.completed", "response.done":
+		case "response.completed", "response.done", "response.incomplete":
 			if streamResponse.Response != nil {
-				if streamResponse.Response.Usage != nil {
-					if streamResponse.Response.Usage.InputTokens != 0 {
-						usage.PromptTokens = streamResponse.Response.Usage.InputTokens
-					}
-					if streamResponse.Response.Usage.OutputTokens != 0 {
-						usage.CompletionTokens = streamResponse.Response.Usage.OutputTokens
-					}
-					if streamResponse.Response.Usage.TotalTokens != 0 {
-						usage.TotalTokens = streamResponse.Response.Usage.TotalTokens
-					}
-					copyResponsesCacheDetails(&usage.PromptTokensDetails, streamResponse.Response.Usage.InputTokensDetails)
+				if details := streamResponse.Response.Usage; details != nil {
+					usage = details.ResponsesUsage()
+					hasUsage = true
 				}
 				if streamResponse.Response.HasImageGenerationCall() {
 					c.Set("image_generation_call", true)
@@ -125,7 +113,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			}
 		case "response.output_text.delta":
 			// 处理输出文本
-			responseTextBuilder.WriteString(streamResponse.Delta)
+			responseTextBuilder.WriteString(streamResponse.DeltaText())
 		case dto.ResponsesOutputTypeItemDone:
 			// 函数调用处理
 			if streamResponse.Item != nil {
@@ -140,46 +128,102 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			}
 		}
 		if writeErr != nil {
+			streamErr = types.NewError(writeErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			sr.Stop(writeErr)
 			return
 		}
-		if responsesCompleted(streamResponse) {
+		if finish != "" {
+			finished = true
 			sr.Delivered()
 		}
-	}, helper.WithFirstResponsePredicate(hasResponsesStreamOutput))
+	}, helper.WithManualFirstResponse())
 
-	if usage.CompletionTokens == 0 {
-		// 计算输出文本的 token 数量
-		tempStr := responseTextBuilder.String()
-		if len(tempStr) > 0 {
-			// 非正常结束，使用输出文本的 token 数量
-			completionTokens := service.CountTextToken(tempStr, info.UpstreamModelName)
-			usage.CompletionTokens = completionTokens
-		}
+	if streamErr != nil {
+		return nil, streamErr
 	}
-
-	if usage.PromptTokens == 0 && usage.CompletionTokens != 0 {
+	if err := unfinishedStreamError(c, info, finished); err != nil {
+		return nil, err
+	}
+	if !hasUsage && responseTextBuilder.Len() > 0 {
+		usage.CompletionTokens = service.CountTextToken(responseTextBuilder.String(), info.UpstreamModelName)
 		usage.PromptTokens = info.GetEstimatePromptTokens()
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
-
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-
-	return usage, nil
+	return &usage, nil
 }
 
-// Responses starts with lifecycle events that carry no generated output.
+// A socket EOF alone does not prove success for per-call pricing. Keep
+// the normal text-estimation fallback for metered, EOF-delimited streams.
+func unfinishedStreamError(c *gin.Context, info *relaycommon.RelayInfo, finished bool) *types.NewAPIError {
+	if finished {
+		return nil
+	}
+	status := info.StreamStatus
+	if status.IsNormalEnd() && !status.HasErrors() && info.ReceivedResponseCount > 0 {
+		snap := info.TieredBillingSnapshot
+		if status.EndReason == relaycommon.StreamEndReasonDone || snap == nil || !billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash) {
+			return nil
+		}
+	}
+	common.SetContextKey(c, constant.ContextKeyStreamFailed, true)
+	if status.EndError != nil {
+		return types.NewOpenAIError(status.EndError, types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+	}
+	return types.NewOpenAIError(fmt.Errorf("upstream stream ended without completion (%s)", status.EndReason), types.ErrorCodeBadResponse, http.StatusBadGateway)
+}
+
 func hasResponsesStreamOutput(data string) bool {
-	var chunk struct {
-		Type  string          `json:"type"`
-		Delta json.RawMessage `json:"delta"`
-		Item  *struct {
-			Type string `json:"type"`
-		} `json:"item"`
-	}
-	if common.UnmarshalJsonStr(data, &chunk) != nil {
-		return false
-	}
+	var chunk dto.ResponsesStreamResponse
+	return common.UnmarshalJsonStr(data, &chunk) == nil && responsesEventHasOutput(chunk)
+}
+
+func responsesEventHasOutput(chunk dto.ResponsesStreamResponse) bool {
 	return hasNonEmptyJSONValue(chunk.Delta) || (chunk.Type == "response.output_item.added" && chunk.Item != nil && chunk.Item.Type == "function_call") || chunk.Type == "response.image_generation_call.partial_image"
+}
+
+func responseFailure(r *dto.OpenAIResponsesResponse) *types.NewAPIError {
+	if r == nil {
+		return nil
+	}
+	if e := r.GetOpenAIError(); e != nil {
+		return types.WithOpenAIError(*e, http.StatusInternalServerError)
+	}
+	switch string(r.Status) {
+	case `"failed"`, `"cancelled"`, `"canceled"`:
+		return types.NewOpenAIError(fmt.Errorf("upstream response status: %s", r.Status), types.ErrorCodeBadResponse, http.StatusInternalServerError)
+	}
+	return nil
+}
+
+// responsesTerminal classifies both the native protocol and the response.done
+// variant. An empty finish reason and no error means more events may follow.
+func responsesTerminal(event dto.ResponsesStreamResponse) (string, *types.NewAPIError) {
+	if e := responseFailure(event.Response); e != nil {
+		return "", e
+	}
+	if e := dto.GetOpenAIError(event.Error); e != nil {
+		return "", types.WithOpenAIError(*e, http.StatusInternalServerError)
+	}
+	switch event.Type {
+	case "error", "response.error", "response.failed", "response.cancelled", "response.canceled":
+		message := event.Message
+		if message == "" {
+			message = "responses stream error: " + event.Type
+		}
+		return "", types.WithOpenAIError(types.OpenAIError{Message: message, Code: event.Code}, http.StatusInternalServerError)
+	case "response.completed", "response.done", "response.incomplete":
+		if reason := event.Response.IncompleteFinishReason(); reason != "" {
+			return reason, nil
+		}
+		if event.Type == "response.incomplete" {
+			return "length", nil
+		}
+		if responsesCompleted(event) {
+			return "stop", nil
+		}
+		return "", types.NewOpenAIError(fmt.Errorf("invalid responses terminal event: %s", event.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
+	}
+	return "", nil
 }
 
 func responsesCompleted(event dto.ResponsesStreamResponse) bool {

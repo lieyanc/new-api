@@ -102,7 +102,14 @@ func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
 type StreamScannerOption func(*streamScannerConfig)
 
 type streamScannerConfig struct {
-	isFirstResponse func(data string) bool
+	isFirstResponse     func(data string) bool
+	manualFirstResponse bool
+}
+
+// WithManualFirstResponse lets a converter record the first output only
+// after decoding the event and successfully writing it downstream.
+func WithManualFirstResponse() StreamScannerOption {
+	return func(cfg *streamScannerConfig) { cfg.manualFirstResponse = true }
 }
 
 // WithFirstResponsePredicate delays info.SetFirstResponseTime until a
@@ -133,8 +140,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		writer.stop()
 	}
 
-	// 无条件新建 StreamStatus
-	info.StreamStatus = relaycommon.NewStreamStatus()
+	if info.StreamStatus == nil || info.StreamStatus.EndReason != relaycommon.StreamEndReasonNone {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
@@ -313,7 +321,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				continue
 			}
 			if data != "[DONE]" {
-				if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
+				if !cfg.manualFirstResponse && info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
 					info.SetFirstResponseTime()
 				}
 				info.ReceivedResponseCount++

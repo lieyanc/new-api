@@ -228,11 +228,12 @@ type Usage struct {
 	UsageSemantic        string `json:"usage_semantic,omitempty"`
 	UsageSource          string `json:"usage_source,omitempty"`
 
-	PromptTokensDetails    InputTokenDetails  `json:"prompt_tokens_details"`
-	CompletionTokenDetails OutputTokenDetails `json:"completion_tokens_details"`
-	InputTokens            int                `json:"input_tokens"`
-	OutputTokens           int                `json:"output_tokens"`
-	InputTokensDetails     *InputTokenDetails `json:"input_tokens_details"`
+	PromptTokensDetails    InputTokenDetails   `json:"prompt_tokens_details"`
+	CompletionTokenDetails OutputTokenDetails  `json:"completion_tokens_details"`
+	InputTokens            int                 `json:"input_tokens"`
+	OutputTokens           int                 `json:"output_tokens"`
+	InputTokensDetails     *InputTokenDetails  `json:"input_tokens_details"`
+	OutputTokensDetails    *OutputTokenDetails `json:"output_tokens_details,omitempty"`
 
 	// claude cache 1h
 	ClaudeCacheCreation5mTokens int `json:"claude_cache_creation_5_m_tokens"`
@@ -240,6 +241,31 @@ type Usage struct {
 
 	// OpenRouter Params
 	Cost any `json:"cost,omitempty"`
+}
+
+// ResponsesUsage maps the Responses wire format to the fields shared by
+// Chat and native billing. Media details are independent of cache details.
+func (u *Usage) ResponsesUsage() Usage {
+	if u == nil {
+		return Usage{}
+	}
+	usage := Usage{
+		PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens,
+		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+		TotalTokens:            u.TotalTokens,
+		PromptTokensDetails:    u.PromptTokensDetails,
+		CompletionTokenDetails: u.CompletionTokenDetails,
+	}
+	if usage.TotalTokens == 0 {
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	}
+	if u.InputTokensDetails != nil {
+		usage.PromptTokensDetails = *u.InputTokensDetails
+	}
+	if u.OutputTokensDetails != nil {
+		usage.CompletionTokenDetails = *u.OutputTokensDetails
+	}
+	return usage
 }
 
 type OpenAIVideoResponse struct {
@@ -363,7 +389,26 @@ func (o *OpenAIResponsesResponse) GetSize() string {
 }
 
 type IncompleteDetails struct {
-	Reasoning string `json:"reasoning"`
+	Reason    string `json:"reason,omitempty"`
+	Reasoning string `json:"reasoning,omitempty"` // legacy provider spelling
+}
+
+// IncompleteFinishReason translates truncation before checking for tool calls.
+// A partial JSON argument must never be advertised as a completed tool call.
+func (r *OpenAIResponsesResponse) IncompleteFinishReason() string {
+	if r == nil {
+		return ""
+	}
+	if d := r.IncompleteDetails; d != nil {
+		if d.Reason == "content_filter" || (d.Reason == "" && d.Reasoning == "content_filter") {
+			return "content_filter"
+		}
+		return "length"
+	}
+	if string(r.Status) == `"incomplete"` {
+		return "length"
+	}
+	return ""
 }
 
 type ResponsesOutput struct {
@@ -421,7 +466,10 @@ const (
 type ResponsesStreamResponse struct {
 	Type     string                   `json:"type"`
 	Response *OpenAIResponsesResponse `json:"response,omitempty"`
-	Delta    string                   `json:"delta,omitempty"`
+	Delta    json.RawMessage          `json:"delta,omitempty"`
+	Error    any                      `json:"error,omitempty"`
+	Message  string                   `json:"message,omitempty"`
+	Code     any                      `json:"code,omitempty"`
 	Item     *ResponsesOutput         `json:"item,omitempty"`
 	// - response.function_call_arguments.delta
 	// - response.function_call_arguments.done
@@ -430,6 +478,15 @@ type ResponsesStreamResponse struct {
 	SummaryIndex *int                           `json:"summary_index,omitempty"`
 	ItemID       string                         `json:"item_id,omitempty"`
 	Part         *ResponsesReasoningSummaryPart `json:"part,omitempty"`
+}
+
+// DeltaText decodes text events while leaving structured deltas intact for
+// native passthrough. Objects are not Chat text or function arguments.
+func (r ResponsesStreamResponse) DeltaText() string {
+	if len(r.Delta) == 0 || r.Delta[0] != '"' {
+		return ""
+	}
+	return common.JsonRawMessageToString(r.Delta)
 }
 
 // GetOpenAIError 从动态错误类型中提取OpenAIError结构

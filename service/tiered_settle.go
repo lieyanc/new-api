@@ -9,6 +9,43 @@ import (
 // TieredResultWrapper wraps billingexpr.TieredResult for use at the service layer.
 type TieredResultWrapper = billingexpr.TieredResult
 
+// cachedMediaOverlap returns only intersections supported by the upstream
+// breakdown. Invalid detail must never create independently billable img_cr.
+func cachedMediaOverlap(usage *dto.Usage) (image, audio int) {
+	d := usage.PromptTokensDetails
+	parts := d.CachedTokensDetails
+	if parts == nil || d.CachedTokens < 0 || d.CachedTokens > usage.PromptTokens {
+		return 0, 0
+	}
+	left := d.CachedTokens
+	for _, n := range []*int{parts.ImageTokens, parts.AudioTokens, parts.TextTokens} {
+		if n != nil {
+			if *n < 0 || *n > left {
+				return 0, 0
+			}
+			left -= *n
+		}
+	}
+	uncached := usage.PromptTokens - d.CachedTokens
+	if parts.ImageTokens != nil {
+		image = *parts.ImageTokens
+		if image > d.ImageTokens || d.ImageTokens-image > uncached {
+			return 0, 0
+		}
+		uncached -= d.ImageTokens - image
+	}
+	if parts.AudioTokens != nil {
+		audio = *parts.AudioTokens
+		if audio > d.AudioTokens || d.AudioTokens-audio > uncached {
+			return 0, 0
+		}
+	}
+	if parts.TextTokens != nil && d.TextTokens > 0 && *parts.TextTokens > d.TextTokens {
+		return 0, 0
+	}
+	return image, audio
+}
+
 // BuildTieredTokenParams constructs billingexpr.TokenParams from a dto.Usage,
 // normalizing P and C so they mean "tokens not separately priced by the
 // expression". Sub-categories (cache, image, audio) are only subtracted
@@ -40,35 +77,21 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 
 	img := float64(usage.PromptTokensDetails.ImageTokens)
 	imgCR := float64(0)
-	if usedVars["img_cr"] && !isClaudeUsageSemantic {
-		details := usage.PromptTokensDetails.CachedTokensDetails
-		if details != nil && details.ImageTokens != nil {
-			cachedImage := *details.ImageTokens
-			cached := usage.PromptTokensDetails.CachedTokens
-			image := usage.PromptTokensDetails.ImageTokens
-			valid := cachedImage >= 0 && cached >= cachedImage && image >= cachedImage &&
-				cached <= usage.PromptTokens && image <= usage.PromptTokens-(cached-cachedImage)
-			if valid {
-				remaining := cached - cachedImage
-				for _, count := range []*int{details.TextTokens, details.AudioTokens} {
-					if count == nil {
-						continue
-					}
-					if *count < 0 || *count > remaining {
-						valid = false
-						break
-					}
-					remaining -= *count
-				}
-			}
-			if valid {
-				imgCR = float64(cachedImage)
-				cr -= imgCR
-				img -= imgCR
-			}
+	ai := float64(usage.PromptTokensDetails.AudioTokens)
+	if !isClaudeUsageSemantic && (usedVars["img_cr"] || usedVars["cr"]) {
+		cachedImage, cachedAudio := cachedMediaOverlap(usage)
+		if usedVars["img_cr"] {
+			imgCR = float64(cachedImage)
+			cr -= imgCR
+			img -= imgCR
+		} else if usedVars["img"] {
+			// Legacy prices assign cached images to cr, never both cr and img.
+			img -= float64(cachedImage)
+		}
+		if usedVars["cr"] && usedVars["ai"] {
+			ai -= float64(cachedAudio)
 		}
 	}
-	ai := float64(usage.PromptTokensDetails.AudioTokens)
 	imgO := float64(usage.CompletionTokenDetails.ImageTokens)
 	ao := float64(usage.CompletionTokenDetails.AudioTokens)
 
@@ -81,27 +104,32 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	}
 
 	if !isClaudeUsageSemantic {
+		// Some providers omit overlap details or return inconsistent
+		// subtotals. A category cannot consume more than the remaining total.
+		take := func(total *float64, amount float64) float64 {
+			n := max(0, min(*total, amount))
+			*total -= n
+			return n
+		}
+		imgCR = take(&p, imgCR)
 		if usedVars["cr"] {
-			p -= cr
+			cr = take(&p, cr)
 		}
-		p -= cc12h + imgCR
+		cc12h = take(&p, cc12h)
 		if usedVars["cc"] {
-			p -= cc
-		}
-		if usedVars["cc1h"] {
-			p -= cc1h
+			cc = take(&p, cc)
 		}
 		if usedVars["img"] {
-			p -= img
+			img = take(&p, img)
 		}
 		if usedVars["ai"] {
-			p -= ai
+			ai = take(&p, ai)
 		}
 		if usedVars["img_o"] {
-			c -= imgO
+			imgO = take(&c, imgO)
 		}
 		if usedVars["ao"] {
-			c -= ao
+			ao = take(&c, ao)
 		}
 	}
 

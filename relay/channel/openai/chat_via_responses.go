@@ -55,8 +55,8 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if oaiError := responsesResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if apiErr := responseFailure(&responsesResp); apiErr != nil {
+		return nil, apiErr
 	}
 
 	chatId := helper.GetResponseID(c)
@@ -65,7 +65,7 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if usage == nil || usage.TotalTokens == 0 {
+	if responsesResp.Usage == nil {
 		text := service.ExtractOutputTextFromResponses(&responsesResp)
 		usage = service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
 		chatResp.Usage = *usage
@@ -107,6 +107,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		usageText   strings.Builder
 		sentStart   bool
 		sentStop    bool
+		hasUsage    bool
 		sawToolCall bool
 		streamErr   *types.NewAPIError
 	)
@@ -226,6 +227,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if !sendChatChunk(chunk) {
 			return false
 		}
+		info.SetFirstResponseTime()
 		hasSentReasoningSummary = true
 		return true
 	}
@@ -284,6 +286,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if !sendChatChunk(chunk) {
 			return false
 		}
+		info.SetFirstResponseTime()
 		sawToolCall = true
 
 		// Include tool call data in the local builder for fallback token estimation.
@@ -309,12 +312,11 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
-		if streamResp.Type == "response.done" && !responsesCompleted(streamResp) {
-			if streamResp.Response == nil || streamResp.Response.Error != nil || string(streamResp.Response.Status) == `"failed"` {
-				streamResp.Type = "response.failed"
-			} else if string(streamResp.Response.Status) != `"incomplete"` && streamResp.Response.IncompleteDetails == nil {
-				return
-			}
+		finishReason, failure := responsesTerminal(streamResp)
+		if failure != nil {
+			streamErr = failure
+			sr.Stop(failure)
+			return
 		}
 		switch streamResp.Type {
 		case "response.created":
@@ -328,7 +330,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			}
 
 		//case "response.reasoning_text.delta":
-		//if !sendReasoningDelta(streamResp.Delta) {
+		//if !sendReasoningDelta(streamResp.DeltaText()) {
 		//	sr.Stop(streamErr)
 		//	return
 		//}
@@ -336,7 +338,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		//case "response.reasoning_text.done":
 
 		case "response.reasoning_summary_text.delta":
-			if !sendReasoningSummaryDelta(streamResp.Delta) {
+			if !sendReasoningSummaryDelta(streamResp.DeltaText()) {
 				sr.Stop(streamErr)
 				return
 			}
@@ -370,10 +372,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				return
 			}
 
-			if streamResp.Delta != "" {
-				outputText.WriteString(streamResp.Delta)
-				usageText.WriteString(streamResp.Delta)
-				delta := streamResp.Delta
+			if delta := streamResp.DeltaText(); delta != "" {
+				outputText.WriteString(delta)
+				usageText.WriteString(delta)
 				chunk := &dto.ChatCompletionsStreamResponse{
 					Id:      responseId,
 					Object:  "chat.completion.chunk",
@@ -392,6 +393,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 					sr.Stop(streamErr)
 					return
 				}
+				info.SetFirstResponseTime()
 			}
 
 		case "response.output_item.added", "response.output_item.done":
@@ -441,15 +443,16 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if callID == "" {
 				break
 			}
-			toolCallArgsByID[callID] += streamResp.Delta
-			if !sendToolCallDelta(callID, "", streamResp.Delta) {
+			delta := streamResp.DeltaText()
+			toolCallArgsByID[callID] += delta
+			if !sendToolCallDelta(callID, "", delta) {
 				sr.Stop(streamErr)
 				return
 			}
 
 		case "response.function_call_arguments.done":
 
-		case "response.completed", "response.done":
+		case "response.completed", "response.done", "response.incomplete":
 			if streamResp.Response != nil {
 				if streamResp.Response.Model != "" {
 					model = streamResp.Response.Model
@@ -457,26 +460,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				if streamResp.Response.CreatedAt != 0 {
 					createAt = int64(streamResp.Response.CreatedAt)
 				}
-				if streamResp.Response.Usage != nil {
-					if streamResp.Response.Usage.InputTokens != 0 {
-						usage.PromptTokens = streamResp.Response.Usage.InputTokens
-						usage.InputTokens = streamResp.Response.Usage.InputTokens
-					}
-					if streamResp.Response.Usage.OutputTokens != 0 {
-						usage.CompletionTokens = streamResp.Response.Usage.OutputTokens
-						usage.OutputTokens = streamResp.Response.Usage.OutputTokens
-					}
-					if streamResp.Response.Usage.TotalTokens != 0 {
-						usage.TotalTokens = streamResp.Response.Usage.TotalTokens
-					} else {
-						usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-					}
-					if streamResp.Response.Usage.InputTokensDetails != nil {
-						usage.PromptTokensDetails = *streamResp.Response.Usage.InputTokensDetails
-					}
-					if streamResp.Response.Usage.CompletionTokenDetails.ReasoningTokens != 0 {
-						usage.CompletionTokenDetails.ReasoningTokens = streamResp.Response.Usage.CompletionTokenDetails.ReasoningTokens
-					}
+				if details := streamResp.Response.Usage; details != nil {
+					*usage = details.ResponsesUsage()
+					hasUsage = true
 				}
 			}
 
@@ -488,11 +474,8 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo != nil {
 					info.ClaudeConvertInfo.Usage = usage
 				}
-				finishReason := "stop"
-				if sawToolCall && outputText.Len() == 0 {
+				if finishReason == "stop" && sawToolCall && outputText.Len() == 0 {
 					finishReason = "tool_calls"
-				} else if streamResp.Response != nil && (string(streamResp.Response.Status) == `"incomplete"` || streamResp.Response.IncompleteDetails != nil) {
-					finishReason = "length"
 				}
 				stop := helper.GenerateStopResponse(responseId, createAt, model, finishReason)
 				if !sendChatChunk(stop) {
@@ -502,30 +485,18 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				sentStop = true
 			}
 
-			if responsesCompleted(streamResp) {
-				sr.Done()
-			}
-		case "response.error", "response.failed":
-			if streamResp.Response != nil {
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
-					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
-					sr.Stop(streamErr)
-					return
-				}
-			}
-			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			sr.Stop(streamErr)
-			return
-
-		default:
+			sr.Done()
 		}
-	}, helper.WithFirstResponsePredicate(hasResponsesStreamOutput))
+	}, helper.WithManualFirstResponse())
 
 	if streamErr != nil {
 		return nil, streamErr
 	}
 
-	if usage.TotalTokens == 0 {
+	if err := unfinishedStreamError(c, info, sentStop); err != nil {
+		return nil, err
+	}
+	if !hasUsage {
 		usage = service.ResponseText2Usage(c, usageText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 	}
 

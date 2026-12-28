@@ -41,6 +41,8 @@ Powered by [expr-lang/expr](https://github.com/expr-lang/expr). Expressions are 
 | `img` | 图片输入 token 数 |
 | `ai` | 音频输入 token 数 |
 
+当 OpenAI 输入中图片和音频与缓存命中重叠时，系统只对同一份用量计价一次。表达式同时使用 `cr`、`img` 但省略 `img_cr` 时，缓存图片按 `cr` 计价。显式使用 `img_cr` 时，交集只按 `img_cr` 计价。`cr` 和 `ai` 同时出现时，缓存音频归入 `cr`。缺少或无法验证交集明细时，`img_cr` 取 0，单独计价的媒体用量以剩余输入总量为上限。`len` 始终保留原始输入总量。
+
 **输出侧变量：**
 
 | 变量 | 含义 |
