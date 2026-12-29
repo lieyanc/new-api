@@ -1,11 +1,11 @@
-name: Publish v0.13.2 memory-optimized image
+name: Publish v0.13.2 fork image
 run-name: Publish ${{ inputs.version }} from ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Immutable fork version, e.g. v0.13.2-memory.1'
+        description: 'Immutable fork version, e.g. v0.13.2-fix.6 or v0.13.2-memory.5'
         required: true
         type: string
 
@@ -31,8 +31,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" == 'v0.13.2-memory-opt' ]]
-          [[ "$RELEASE_VERSION" =~ ^v0\.13\.2-memory\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_NAME" != 'v0.13.2-memory-opt' || ! "$RELEASE_VERSION" =~ ^v0\.13\.2-(memory|fix)\.[0-9]+$ ]]; then
+            echo 'Invalid fork branch or release version.' >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --refs origin "refs/tags/$RELEASE_VERSION" >/dev/null; then
+            echo 'This tag already exists. Choose a new version.' >&2
+            exit 1
+          elif [[ $? -ne 2 ]]; then
+            echo 'Could not verify the remote tag.' >&2
+            exit 1
+          fi
           if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
             echo 'This version is already published; choose a new version.' >&2
             exit 1
@@ -111,12 +120,16 @@ jobs:
           cat > /tmp/release-notes.md <<'NOTES'
           Memory-optimized new-api based on v0.13.2. Includes bulk RawMessage copies, Responses field filtering, disk-backed outbound JSON, independent request replay cursors, lower-copy parameter edits, and a configurable upstream response-header timeout (default 1800 seconds).
 
-          The image was tested with Go 1.26.1, targeted regression/race tests, and an isolated SQLite startup/frontend smoke check. Disk-cache settings control outbound spill behavior. This is a v0.13.2 fork release; it does not upgrade the application to v1.0.
+          The image was tested with Go 1.26.1, regression and race tests for the affected packages, and an isolated SQLite startup/frontend smoke check. Disk-cache settings control outbound spill behavior. This fork stays on v0.13.2.
 
           `image.json` records the source revision, image ID, and registry digest. The compressed Docker archive supports verified offline deployment via `docker load`. See `SHA256SUMS` before importing it.
           NOTES
+          notes="docs/releases/$RELEASE_VERSION.md"
+          if [[ ! -s "$notes" ]]; then
+            notes=/tmp/release-notes.md
+          fi
           gh release create "$RELEASE_VERSION" --target "$GITHUB_SHA" \
-            --title "new-api $RELEASE_VERSION" --notes-file /tmp/release-notes.md \
+            --title "new-api $RELEASE_VERSION" --notes-file "$notes" \
             --latest=false release-assets/*
       - name: Cleanup smoke container
         if: always()
