@@ -214,19 +214,41 @@ func TestListModelsTokenLimitIncludesTieredBillingModel(t *testing.T) {
 	withSelfUseModeDisabled(t)
 	withTieredBillingConfig(t, map[string]string{
 		"zz-token-tiered-visible-model":      "tiered_expr",
+		"zz-token-disabled-model":            "tiered_expr",
+		"zz-token-not-allowed-model":         "tiered_expr",
 		"zz-token-tiered-empty-expr-model":   "tiered_expr",
 		"zz-token-tiered-missing-expr-model": "tiered_expr",
 	}, map[string]string{
 		"zz-token-tiered-visible-model":    `tier("base", p * 1 + c * 2)`,
+		"zz-token-disabled-model":          `tier("base", p * 1 + c * 2)`,
+		"zz-token-not-allowed-model":       `tier("base", p * 1 + c * 2)`,
 		"zz-token-tiered-empty-expr-model": "",
 	})
+
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id: 1002, Username: "token-model-list-user", Group: "default",
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "vip", Model: "zz-token-tiered-visible-model", ChannelId: 1, Enabled: true},
+		{Group: "vip", Model: "zz-token-tiered-empty-expr-model", ChannelId: 1, Enabled: true},
+		{Group: "vip", Model: "zz-token-tiered-missing-expr-model", ChannelId: 1, Enabled: true},
+		{Group: "vip", Model: "zz-token-unpriced-model", ChannelId: 1, Enabled: true},
+		{Group: "vip", Model: "zz-token-not-allowed-model", ChannelId: 1, Enabled: true},
+		{Group: "vip", Model: "zz-token-tiered-visible-model", ChannelId: 2, Enabled: false},
+		{Group: "vip", Model: "zz-token-disabled-model", ChannelId: 2, Enabled: false},
+		{Group: "default", Model: "zz-token-disabled-model", ChannelId: 3, Enabled: true},
+	}).Error)
 
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	ctx.Set("id", 1002)
+	common.SetContextKey(ctx, constant.ContextKeyTokenGroup, "vip")
 	common.SetContextKey(ctx, constant.ContextKeyTokenModelLimitEnabled, true)
 	common.SetContextKey(ctx, constant.ContextKeyTokenModelLimit, map[string]bool{
 		"zz-token-tiered-visible-model":      true,
+		"zz-token-disabled-model":            true,
 		"zz-token-tiered-empty-expr-model":   true,
 		"zz-token-tiered-missing-expr-model": true,
 		"zz-token-unpriced-model":            true,
@@ -236,6 +258,8 @@ func TestListModelsTokenLimitIncludesTieredBillingModel(t *testing.T) {
 
 	ids := decodeListModelsResponse(t, recorder)
 	require.Contains(t, ids, "zz-token-tiered-visible-model")
+	require.NotContains(t, ids, "zz-token-disabled-model")
+	require.NotContains(t, ids, "zz-token-not-allowed-model")
 	require.NotContains(t, ids, "zz-token-tiered-empty-expr-model")
 	require.NotContains(t, ids, "zz-token-tiered-missing-expr-model")
 	require.NotContains(t, ids, "zz-token-unpriced-model")
