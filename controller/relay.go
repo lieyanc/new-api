@@ -140,9 +140,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
-	if settings := operation_setting.GetGeneralSetting(); relayFormat == types.RelayFormatClaude && relayInfo.IsStream && settings.PingIntervalEnabled && !relayInfo.DisablePing {
-		stop := helper.StartStreamKeepAlive(c, time.Duration(settings.PingIntervalSeconds)*time.Second)
-		defer stop()
+	if settings := operation_setting.GetGeneralSetting(); relayInfo.IsStream && settings.PingIntervalEnabled && !relayInfo.DisablePing {
+		interval := time.Duration(settings.PingIntervalSeconds) * time.Second
+		switch relayFormat {
+		case types.RelayFormatClaude:
+			stop := helper.StartStreamKeepAlive(c, interval)
+			defer stop()
+		case types.RelayFormatOpenAIResponses:
+			stop := helper.StartResponsesKeepAlive(c, interval)
+			defer stop()
+		}
 	}
 	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
 	needCountToken := constant.CountToken

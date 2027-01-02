@@ -661,6 +661,73 @@ func TestStreamScannerHandler_PingInterleavesWithSlowUpstream(t *testing.T) {
 		"expected at least 3 pings during 5s stream with 1s ping interval; got %d", pingCount)
 }
 
+type timedFlushWriter struct {
+	*httptest.ResponseRecorder
+	flushed chan time.Time
+}
+
+func (w *timedFlushWriter) Flush() {
+	w.ResponseRecorder.Flush()
+	w.flushed <- time.Now()
+}
+
+func TestResponsesKeepAliveAcrossHeadersAndOutput(t *testing.T) {
+	const interval = 400 * time.Millisecond
+	w := &timedFlushWriter{httptest.NewRecorder(), make(chan time.Time, 8)}
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	start := time.Now()
+	stop := StartResponsesKeepAlive(c, interval)
+	defer stop()
+
+	// The upstream attempt finishes waiting for headers halfway through
+	// the interval. Its cleanup must not stop the request timer.
+	stopAttempt := StartStreamKeepAlive(c, interval)
+	time.Sleep(interval / 2)
+	stopAttempt()
+	reader, upstream := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		StreamScannerHandler(c, &http.Response{Body: reader}, &relaycommon.RelayInfo{}, func(data string, sr *StreamResult) {
+			assert.NoError(t, StringData(c, data))
+			if data == "end" {
+				sr.Delivered()
+			}
+		})
+	}()
+	defer func() {
+		_ = upstream.Close()
+		<-done
+	}()
+	nextFlush := func() time.Time {
+		t.Helper()
+		select {
+		case at := <-w.flushed:
+			return at
+		case <-time.After(2 * interval):
+			t.Fatal("missing downstream flush")
+			return time.Time{}
+		}
+	}
+	_, err := io.WriteString(upstream, ": upstream keepalive\n\n")
+	require.NoError(t, err)
+	first := nextFlush()
+	require.GreaterOrEqual(t, first.Sub(start), interval)
+	require.Less(t, first.Sub(start), interval+interval/3)
+
+	time.Sleep(interval / 2)
+	_, err = io.WriteString(upstream, "data: delta\n\n")
+	require.NoError(t, err)
+	delta := nextFlush()
+	require.GreaterOrEqual(t, nextFlush().Sub(delta), interval)
+	_, err = io.WriteString(upstream, "data: end\n\n")
+	require.NoError(t, err)
+	<-done
+	stop()
+	require.Equal(t, ": PING\n\ndata: delta\n\n: PING\n\ndata: end\n\n", w.Body.String())
+}
+
 type headerCommitWriter struct {
 	*httptest.ResponseRecorder
 	headerStarted chan struct{}

@@ -134,10 +134,17 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		}
 	}
 
-	// Finish the request keepalive before changing headers. The scanner owns
-	// subsequent ping and data writes through its shared write mutex.
+	// Responses keeps the request timer across upstream headers and retries.
+	// Other protocols retain the scanner's own ping loop.
+	var requestPing *streamKeepAliveWriter
+	var pingFailed <-chan error
 	if writer := keepAliveWriter(c); writer != nil {
-		writer.stop()
+		if writer.requestScoped && !info.DisablePing {
+			requestPing = writer
+			pingFailed = writer.pingFailed
+		} else {
+			writer.stop()
+		}
 	}
 
 	if info.StreamStatus == nil || info.StreamStatus.EndReason != relaycommon.StreamEndReasonNone {
@@ -168,7 +175,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}
 
 	generalSettings := operation_setting.GetGeneralSetting()
-	pingEnabled := generalSettings.PingIntervalEnabled && !info.DisablePing
+	pingEnabled := requestPing == nil && generalSettings.PingIntervalEnabled && !info.DisablePing
 	pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
 	if pingInterval <= 0 {
 		pingInterval = DefaultPingInterval
@@ -274,11 +281,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		}()
 		for data := range dataChan {
 			sr.reset()
-			func() {
-				writeMutex.Lock()
-				defer writeMutex.Unlock()
-				dataHandler(data, sr)
-			}()
+			if requestPing != nil {
+				requestPing.writeFrame(data, sr, dataHandler)
+			} else {
+				func() {
+					writeMutex.Lock()
+					defer writeMutex.Unlock()
+					dataHandler(data, sr)
+				}()
+			}
 			if sr.IsStopped() {
 				return
 			}
@@ -356,6 +367,8 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	// 主循环等待完成或超时
 	select {
+	case err := <-pingFailed:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
 	case <-ticker.C:
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
 	case <-stopChan:

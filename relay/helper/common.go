@@ -18,13 +18,20 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// streamKeepAliveWriter 在业务写入前保活，写入开始时等待心跳退出。
+// streamKeepAliveWriter serializes pings with complete SSE frames, including multi-write events.
 type streamKeepAliveWriter struct {
 	gin.ResponseWriter
 	mutex       sync.Mutex
 	cancel      context.CancelFunc
 	done        chan struct{}
 	pingContext *gin.Context
+	// Only the foreground writer reads or changes inFrame. The ping goroutine
+	// uses frameMu, never the foreground Write methods.
+	inFrame       bool
+	frameMu       sync.Mutex
+	lastWrite     time.Time
+	requestScoped bool
+	pingFailed    chan error
 }
 
 func (writer *streamKeepAliveWriter) stop() {
@@ -32,32 +39,55 @@ func (writer *streamKeepAliveWriter) stop() {
 	<-writer.done
 }
 
+// Writes outside a scanner callback have no frame boundary, so they take
+// exclusive ownership of the response as before.
+func (writer *streamKeepAliveWriter) beforeWrite() {
+	if !writer.inFrame {
+		writer.stop()
+	}
+}
+
+func (writer *streamKeepAliveWriter) writeFrame(data string, sr *StreamResult, handler func(string, *StreamResult)) {
+	writer.frameMu.Lock()
+	defer writer.frameMu.Unlock()
+	writer.inFrame = true
+	defer func() { writer.inFrame = false }()
+	before := writer.ResponseWriter.Size()
+	handler(data, sr)
+	if writer.ResponseWriter.Size() > max(0, before) {
+		writer.lastWrite = time.Now()
+	}
+	if sr.IsStopped() && !writer.lastWrite.IsZero() {
+		writer.cancel()
+	}
+}
+
 func (writer *streamKeepAliveWriter) Unwrap() http.ResponseWriter {
 	return writer.ResponseWriter
 }
 
 func (writer *streamKeepAliveWriter) Write(data []byte) (int, error) {
-	writer.stop()
+	writer.beforeWrite()
 	return writer.ResponseWriter.Write(data)
 }
 
 func (writer *streamKeepAliveWriter) WriteString(data string) (int, error) {
-	writer.stop()
+	writer.beforeWrite()
 	return writer.ResponseWriter.WriteString(data)
 }
 
 func (writer *streamKeepAliveWriter) WriteHeader(status int) {
-	writer.stop()
+	writer.beforeWrite()
 	writer.ResponseWriter.WriteHeader(status)
 }
 
 func (writer *streamKeepAliveWriter) WriteHeaderNow() {
-	writer.stop()
+	writer.beforeWrite()
 	writer.ResponseWriter.WriteHeaderNow()
 }
 
 func (writer *streamKeepAliveWriter) Flush() {
-	writer.stop()
+	writer.beforeWrite()
 	writer.ResponseWriter.Flush()
 }
 
@@ -79,15 +109,35 @@ func (writer *streamKeepAliveWriter) Written() bool {
 	return writer.ResponseWriter.Written()
 }
 
-func (writer *streamKeepAliveWriter) ping() error {
+func (writer *streamKeepAliveWriter) ping(ctx context.Context, interval time.Duration) (time.Duration, error) {
+	writer.frameMu.Lock()
+	defer writer.frameMu.Unlock()
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	// A downstream write may have made this wakeup obsolete. Upstream
+	// comments and buffered events must not postpone the first ping.
+	if remaining := interval - time.Since(writer.lastWrite); remaining > 0 {
+		return remaining, nil
+	}
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
-	return PingData(writer.pingContext)
+	return interval, PingData(writer.pingContext)
 }
 
 // StartStreamKeepAlive 按 interval 发送心跳，覆盖请求准备和重试；业务写入开始后交给流处理器。
 // 内层请求复用外层的保活，内层清理不会提前结束它。
 func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
+	return startStreamKeepAlive(c, interval, false)
+}
+
+// StartResponsesKeepAlive keeps a single idle timer through retries, upstream
+// headers and SSE scanning. The caller must stop it before returning to Gin.
+func StartResponsesKeepAlive(c *gin.Context, interval time.Duration) func() {
+	return startStreamKeepAlive(c, interval, true)
+}
+
+func startStreamKeepAlive(c *gin.Context, interval time.Duration, requestScoped bool) func() {
 	if previous := keepAliveWriter(c); previous != nil {
 		select {
 		case <-previous.done:
@@ -105,13 +155,22 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
 		interval = DefaultPingInterval
 	}
 	SetEventStreamHeaders(c)
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Minute)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if requestScoped {
+		ctx, cancel = context.WithCancel(c.Request.Context())
+	} else {
+		ctx, cancel = context.WithTimeout(c.Request.Context(), 120*time.Minute)
+	}
 	pingContext := c.Copy()
 	// 心跳使用原 writer，业务写入才会触发交接。
 	pingContext.Writer = c.Writer
-	writer := &streamKeepAliveWriter{ResponseWriter: c.Writer, cancel: cancel, done: make(chan struct{}), pingContext: pingContext}
+	writer := &streamKeepAliveWriter{
+		ResponseWriter: c.Writer, cancel: cancel, done: make(chan struct{}),
+		pingContext: pingContext, requestScoped: requestScoped, pingFailed: make(chan error, 1),
+	}
 	c.Writer = writer
-	go writer.keepAlive(ctx, interval)
+	go writer.keepAlive(ctx, time.NewTimer(interval), interval)
 	return writer.stop
 }
 
@@ -131,24 +190,28 @@ func keepAliveWriter(c *gin.Context) *streamKeepAliveWriter {
 	return nil
 }
 
-func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval time.Duration) {
+func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, timer *time.Timer, interval time.Duration) {
 	defer close(writer.done)
 	defer writer.cancel()
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			logger.LogDebug(writer.pingContext, "SSE ping goroutine panic recovered: %v", recovered)
+			writer.pingFailed <- fmt.Errorf("SSE ping panic: %v", recovered)
 		}
 	}()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if ctx.Err() != nil || writer.ping() != nil {
+		case <-timer.C:
+			next, err := writer.ping(ctx, interval)
+			if err != nil {
+				if ctx.Err() == nil {
+					writer.pingFailed <- err
+				}
 				return
 			}
+			timer.Reset(next)
 		}
 	}
 }
